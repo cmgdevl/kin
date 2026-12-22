@@ -1,15 +1,14 @@
 <p><img src="brand/kin-logo-on-light.png" alt="Kin" height="72"></p>
 
-# Kin
+# Kin: fair token launches that cap people, not wallets
 
-**Fair token launches on Base. Kin limits people, not wallets.**
-
-Wallets funded by the same source share one buy limit, and the pool itself enforces it through a Uniswap v4 hook.
+Wallets funded by the same source share one buy limit, enforced by a Uniswap v4 hook in the pool itself.
 Splitting money across ten wallets no longer buys ten times more.
 
-- **Live site:** https://kinverse.vercel.app (launches run on Base Sepolia with test ETH)
-- **How to test it:** [TEST.md](TEST.md), about 10 minutes, nothing to install
-- **Source:** this repository (contracts, engine and site)
+**[Live site](https://kinverse.vercel.app)** (Base Sepolia, test ETH) · [Test it in 10 minutes](TEST.md) · [Run it locally](#run-it-locally)
+
+- **Stack:** Solidity and Foundry (Uniswap v4 hook), Bun engine, Next.js on Vercel, Base Sepolia
+- **Proof:** 53 contract tests and 62 engine tests; 3 linked wallets tried to buy the full limit and only 1 buy landed
 
 ---
 
@@ -235,7 +234,7 @@ What Kin does not do, today:
 Needs Foundry, Bun and Node.
 
 ```bash
-git clone --recursive https://github.com/andrew1234-arch/kin && cd kin
+git clone --recursive https://github.com/cmgdevl/kin && cd kin
 (cd contracts && forge test)
 (cd engine && bun install && bun test)
 ./engine/scripts/dev-local.sh      # anvil + contracts + engine API on :8787, seeded with demo launches
