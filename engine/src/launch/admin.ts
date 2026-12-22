@@ -2,7 +2,7 @@
  * Launch admin CLI.
  *
  *   bun run src/launch/admin.ts create <slug> <name> <symbol> [capEth=0.01] [freshPoolCapEth=0.02] [registrationHours=24] [windowMin=30] [lockMin=60] [disputeMin=30] [verifiedCapEth=capEth] [minBalanceEth=0.0005] [freshMaxAgeHours=168]
- *   bun run src/launch/admin.ts create-instant <slug> <name> <symbol> [capEth=0.01] [freshPoolCapEth=capEth] [startsInMin=30] [windowMin=30] [lockMin=60] [freshMaxAgeHours=168]
+ *   bun run src/launch/admin.ts create-instant <slug> <name> <symbol> [capEth=0.01] [freshPoolCapEth=capEth] [startsInMin=30] [windowMin=30] [lockMin=60] [freshMaxAgeHours=168] [settleHours=72]
  *                                                     # no registration: creates and deploys now; buyers get permits at buy time
  *   bun run src/launch/admin.ts build <slug>
  *   bun run src/launch/admin.ts deploy <slug>          # factory.createLaunch with the built root; window opens after the dispute period
@@ -63,7 +63,7 @@ switch (cmd) {
     break;
   }
   case "create-instant": {
-    const [name, symbol, cap = "0.01", fresh = cap, startsIn = "30", windowMin = "30", lockMin = "60", maxAgeHours = "168"] = rest;
+    const [name, symbol, cap = "0.01", fresh = cap, startsIn = "30", windowMin = "30", lockMin = "60", maxAgeHours = "168", settleHours = "72"] = rest;
     if (!name || !symbol) throw new Error("name and symbol are required");
     rt.service.create({
       slug,
@@ -78,6 +78,7 @@ switch (cmd) {
         verifiedCapWei: parseEther(cap).toString(),
         freshMaxNonce: 0,
         freshMaxAgeHours: Number(maxAgeHours),
+        settleHours: Number(settleHours),
       },
       window: { delayAfterBuildSec: Math.round(Number(startsIn) * 60), lengthSec: Number(windowMin) * 60, lockSec: Number(lockMin) * 60 },
     });

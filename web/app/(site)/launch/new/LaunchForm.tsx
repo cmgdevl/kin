@@ -84,7 +84,7 @@ export function LaunchForm() {
               <span className="field-suffix">ETH</span>
             </div>
             <p className={okCap ? "field-hint" : "field-error"}>
-              {okCap ? "Wallets funded by the same source share this one limit." : "Between 0.0001 and 0.05 ETH"}
+              {okCap ? "Wallets funded by the same source share this one limit. ETH that arrived in the last 3 days shares one pool of the same size." : "Between 0.0001 and 0.05 ETH"}
             </p>
           </div>
           <div className="field-pair">

@@ -146,9 +146,9 @@ export default function LaunchPage() {
         )}
         <Stat label="limit per entity" value={`${eth(launch.tiers.capWei)} ETH`} sub="linked wallets share one" />
         <Stat
-          label="fresh-wallet pool"
+          label="new-wallet pool"
           value={`${eth(launch.tiers.freshPoolCapWei)} ETH`}
-          sub={instant ? "one limit shared by all fresh wallets" : "split evenly between fresh wallets"}
+          sub={instant ? "one limit shared by all new wallets and new money" : "split evenly between fresh wallets"}
         />
         {launch.baseVerify && BigInt(launch.tiers.verifiedCapWei) > BigInt(launch.tiers.capWei) && (
           <Stat
@@ -370,7 +370,24 @@ function VerifyHuman({ slug, capWei, onVerified }: { slug: string; capWei: strin
   );
 }
 
-function Onchain({ launch, phase, now, entityId, cap, proof }: { launch: LaunchView; phase: Phase; now: number; entityId: Hex; cap: bigint; proof: Hex[] }) {
+function Onchain({
+  launch,
+  phase,
+  now,
+  entityId,
+  cap,
+  proof,
+  buyerCap,
+}: {
+  launch: LaunchView;
+  phase: Phase;
+  now: number;
+  entityId: Hex;
+  cap: bigint;
+  proof: Hex[];
+  /** Instant launches: the most this wallet may spend in total (the money Kin traced). */
+  buyerCap?: bigint;
+}) {
   const { address } = useAccount();
   const client = usePublicClient();
   const o = launch.onchain!;
@@ -388,6 +405,13 @@ function Onchain({ launch, phase, now, entityId, cap, proof }: { launch: LaunchV
     args: [o.poolId, address!],
     query: { enabled: !!DEPLOYMENT && !!address, refetchInterval: 5000 },
   });
+  const mine = useReadContract({
+    address: DEPLOYMENT?.kinHook,
+    abi: kinHookAbi,
+    functionName: "buyerSpent",
+    args: [o.poolId, address!],
+    query: { enabled: !!DEPLOYMENT && !!address && buyerCap !== undefined, refetchInterval: 5000 },
+  });
   const { writeContractAsync, data: hash, isPending } = useWriteContract();
   const receipt = useWaitForTransactionReceipt({ hash });
   const [amount, setAmount] = useState("");
@@ -396,11 +420,15 @@ function Onchain({ launch, phase, now, entityId, cap, proof }: { launch: LaunchV
     if (receipt.isSuccess) {
       spent.refetch();
       owed.refetch();
+      mine.refetch();
     }
   }, [receipt.isSuccess]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const s = (spent.data as bigint | undefined) ?? 0n;
-  const remaining = cap > s ? cap - s : 0n;
+  const groupLeft = cap > s ? cap - s : 0n;
+  const mySpent = (mine.data as bigint | undefined) ?? 0n;
+  const myLeft = buyerCap === undefined ? groupLeft : buyerCap > mySpent ? buyerCap - mySpent : 0n;
+  const remaining = myLeft < groupLeft ? myLeft : groupLeft;
   const unlockAt = o.windowEnd + o.lockDuration;
 
   const buy = async () => {
@@ -450,7 +478,13 @@ function Onchain({ launch, phase, now, entityId, cap, proof }: { launch: LaunchV
         <dt>Entity spent</dt>
         <dd>{eth(s)} ETH</dd>
         <dt>Left for your entity</dt>
-        <dd>{eth(remaining)} ETH</dd>
+        <dd>{eth(groupLeft)} ETH</dd>
+        {buyerCap !== undefined && (
+          <>
+            <dt>You can still spend</dt>
+            <dd>{eth(remaining)} ETH</dd>
+          </>
+        )}
         <dt>In the vault</dt>
         <dd>{tokens((owed.data as bigint | undefined) ?? 0n)} ${launch.symbol}</dd>
       </dl>
@@ -486,10 +520,20 @@ function Onchain({ launch, phase, now, entityId, cap, proof }: { launch: LaunchV
 
 // ------------------------------------------------------------------ instant launches
 
+/** One wallet's part of the new-wallet pool: a tenth, never above the normal limit (poolWalletCap in the engine). */
+const poolShare = (l: LaunchView) => {
+  const [part, cap] = [BigInt(l.tiers.freshPoolCapWei) / 10n, BigInt(l.tiers.capWei)];
+  return part < cap ? part : cap;
+};
+const settleTime = (l: LaunchView) => duration((l.tiers.settleHours ?? 0) * 3600);
+
 const TIER_NOTE: Record<Permit["tier"], (p: Permit, l: LaunchView) => string> = {
   linked: (p) =>
     `Kin traced this wallet's funding to ${p.via ? `${p.via.slice(0, 8)}…, ` : ""}the same source as ${p.entityMembers - 1} other wallet(s). You share one limit.`,
-  fresh: (_p, l) => `A new wallet: it shares the ${eth(l.tiers.freshPoolCapWei)} ETH fresh-wallet pool with every other new wallet.`,
+  fresh: (p, l) =>
+    p.newMoney
+      ? `This wallet's ETH arrived less than ${settleTime(l)} ago, so it shares the ${eth(l.tiers.freshPoolCapWei)} ETH new-wallet pool.`
+      : `A new wallet: it shares the ${eth(l.tiers.freshPoolCapWei)} ETH new-wallet pool with every other new wallet.`,
   aged: () => "No funding link to any other buyer: your own entity and your own limit.",
 };
 
@@ -513,7 +557,7 @@ function InstantWallet({ launch, phase, now, onChange }: { launch: LaunchView; p
     try {
       const raw = cacheKey ? localStorage.getItem(cacheKey) : null;
       const p = raw ? (JSON.parse(raw) as Permit) : null;
-      cached = p && p.deadline > Date.now() / 1000 ? p : null;
+      cached = p && p.buyerCap && p.deadline > Date.now() / 1000 ? p : null;
     } catch {
       cached = null;
     }
@@ -522,18 +566,21 @@ function InstantWallet({ launch, phase, now, onChange }: { launch: LaunchView; p
     api<WalletStatus>(`/launches/${launch.slug}/wallets/${address}`).then(setStatus).catch(() => setStatus(null));
   }, [address, cacheKey, launch.slug]);
 
-  const check = useCallback(async () => {
+  /** `again` re-traces a wallet that already has its limit (after adding ETH), which it must sign for. */
+  const check = useCallback(async (again = false) => {
     if (!address) return;
     setBusy(true);
     setErr(null);
     try {
       // A wallet that already has its limit gets the permit back without signing. A first assignment needs the
       // wallet's own signature, so nobody else can choose when its funding is traced.
-      let p: Permit;
+      let p: Permit | null = null;
       try {
-        p = await post<Permit>(`/launches/${launch.slug}/permit`, { wallet: address });
+        if (!again) p = await post<Permit>(`/launches/${launch.slug}/permit`, { wallet: address });
       } catch (e) {
         if (!(e instanceof ApiError) || e.status !== 401) throw e;
+      }
+      if (!p) {
         const { message } = await api<{ message: string }>(`/launches/${launch.slug}/messages/permit?wallet=${address}`);
         const signature = await signMessageAsync({ message });
         p = await post<Permit>(`/launches/${launch.slug}/permit`, { wallet: address, signature });
@@ -581,18 +628,25 @@ function InstantWallet({ launch, phase, now, onChange }: { launch: LaunchView; p
         </p>
       )}
       {permit && o ? (
-        <Onchain launch={launch} phase={phase} now={now} entityId={permit.entityId} cap={BigInt(permit.cap)} proof={permit.proof} />
+        <Onchain launch={launch} phase={phase} now={now} entityId={permit.entityId} cap={BigInt(permit.cap)} proof={permit.proof} buyerCap={BigInt(permit.buyerCap)} />
       ) : known && o && !handingOut ? (
         <Onchain launch={launch} phase={phase} now={now} entityId={known.entityId as Hex} cap={BigInt(known.cap)} proof={[]} />
       ) : handingOut ? (
         <>
-          <button className="btn btn-primary" onClick={check} disabled={busy}>
+          <button className="btn btn-primary" onClick={() => check()} disabled={busy}>
             {busy ? "Tracing funding…" : known ? "Get my permit" : "Check my limit"}
           </button>
           <p className="small faint" style={{ marginTop: 10 }}>
             Kin reads this wallet&apos;s funding (two hops, exchanges excluded) and signs a permit for your limit that lasts until the
             window closes. It is saved in this browser, so you can still buy if Kin&apos;s engine goes offline. Your wallet
-            signs one free message to ask; nothing is spent.
+            signs one free message to ask; nothing is spent. Your limit covers the ETH in the wallet when you check, so add it first.
+            {!!launch.tiers.settleHours && (
+              <>
+                {" "}
+                ETH that arrived less than {settleTime(launch)} ago, such as an exchange withdrawal, shares the new-wallet pool: up to{" "}
+                {eth(poolShare(launch))} ETH per wallet. ETH from a wallet of yours that already held it counts in full.
+              </>
+            )}
           </p>
         </>
       ) : o ? (
@@ -600,6 +654,15 @@ function InstantWallet({ launch, phase, now, onChange }: { launch: LaunchView; p
       ) : (
         <p className="small muted">The launch isn&apos;t onchain yet.</p>
       )}
+      {permit && handingOut && (
+        <p className="small faint" style={{ marginTop: 10 }}>
+          Added ETH since?{" "}
+          <button className="btn btn-ghost btn-sm" onClick={() => check(true)} disabled={busy}>
+            {busy ? "Tracing funding…" : "Check again"}
+          </button>
+        </p>
+      )}
+      {permit?.note && <Notice>{permit.note}</Notice>}
       {err && <Notice tone="error">{err}</Notice>}
     </div>
   );
@@ -676,6 +739,7 @@ interface Assignment {
   entityId: string;
   tier: Permit["tier"];
   cap: string;
+  buyerCap?: string;
   at: number;
   via?: string;
 }
@@ -708,7 +772,8 @@ function Assignments({ launch }: { launch: LaunchView }) {
                 <th>Wallet</th>
                 <th>Tier</th>
                 <th>Entity</th>
-                <th>Limit</th>
+                <th>Group limit</th>
+                <th>This wallet</th>
                 <th>Linked through</th>
               </tr>
             </thead>
@@ -725,6 +790,7 @@ function Assignments({ launch }: { launch: LaunchView }) {
                       {a.entityId.slice(0, 10)}… <span className="faint">({sizes.get(a.entityId)} wallet{sizes.get(a.entityId) === 1 ? "" : "s"})</span>
                     </td>
                     <td>{eth(a.cap)} ETH</td>
+                    <td>{a.buyerCap ? `${eth(a.buyerCap)} ETH` : ""}</td>
                     <td className="mono">{a.via ? `${a.via.slice(0, 10)}…` : <span className="faint">none</span>}</td>
                   </tr>
                 );

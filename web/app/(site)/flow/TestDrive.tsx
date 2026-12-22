@@ -99,7 +99,9 @@ const driveCost = (capWei: string) => 3n * BigInt(capWei) + 3n * PAD;
  */
 function pickLaunch(ls: LaunchView[], now: number, dripWei: bigint | null) {
   const fits = (l: LaunchView) => dripWei === null || driveCost(l.tiers.capWei) <= dripWei;
-  const instant = ls.filter((l) => l.mode === "instant" && l.onchain && fits(l));
+  // Brand-new test wallets need a launch without the wallet-age and held-money rules: the demo launches.
+  const forNewWallets = (l: LaunchView) => !l.tiers.settleHours && !l.tiers.freshMaxAgeHours;
+  const instant = ls.filter((l) => l.mode === "instant" && l.onchain && fits(l) && forNewWallets(l));
   const open = instant
     .filter((l) => l.onchain!.windowStart <= now && now < l.onchain!.windowEnd - 120)
     .sort((a, b) => Number(!!b.demo) - Number(!!a.demo) || b.onchain!.windowEnd - a.onchain!.windowEnd)[0];
@@ -290,8 +292,12 @@ export function TestDrive() {
         if (P().permits?.[r]) continue;
         for (let i = 0; ; i++) {
           setStatus(i ? `Waiting for the chain indexer to see the transfers (${i * 4} s)…` : "Tracing the funding…");
-          const pv = await api<Preview>(`/launches/${L.slug}/preview/${a[r]}`);
-          if (pv.assigned || pv.links.some((l) => l.from.toLowerCase() === a.main.toLowerCase())) break;
+          // 409: the transfer has landed but the index doesn't show it yet.
+          const pv = await api<Preview>(`/launches/${L.slug}/preview/${a[r]}`).catch((e) => {
+            if (e instanceof ApiError && e.status === 409) return null;
+            throw e;
+          });
+          if (pv?.assigned || pv?.links.some((l) => l.from.toLowerCase() === a.main.toLowerCase())) break;
           if (i >= 30) throw new Error("The chain indexer hasn't seen the transfers yet. Press Continue in a minute.");
           await sleep(4000);
         }

@@ -17,7 +17,7 @@ import { adminClients, deployLaunch, resolveSentTx, withAdminLock } from "./onch
  *   DEMO_CAP_ETH (0.0001)  cap per entity      DEMO_FRESH_CAP_ETH (0.003)  shared cap for wallets with no history
  *   DEMO_LEAD_MIN (40)     when to deploy the next one
  *
- * Demo launches treat only never-used wallets (nonce 0) as fresh, with no age rule: a test wallet that has sent a
+ * Demo launches treat only never-used wallets (nonce 0) as fresh, with no age rule and no held-money rule (settleHours 0): a test wallet that has sent a
  * transaction is judged by its funding links alone, which is what a test drive needs to show.
  *
  * Each demo launch also gets a plain twin: a hookless pool with the same token settings (deployment `plainFactory`),

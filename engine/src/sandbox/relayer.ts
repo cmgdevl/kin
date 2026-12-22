@@ -16,7 +16,7 @@ import {
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { kinHookAbi, kinLaunchFactoryAbi, kinRouterAbi, kinVaultAbi } from "../abi/kin";
-import { assignInstant, INSTANT_METHOD, instantPolicy, signPermit, type PermitAssignment } from "../launch/instant";
+import { assertPermitFormat, assignInstant, INSTANT_METHOD, instantPolicy, signPermit, type PermitAssignment } from "../launch/instant";
 import type { FundingEdge } from "../types";
 
 /**
@@ -229,6 +229,7 @@ export async function runSandbox(cfg: SandboxConfig, emit: (e: SandboxEvent) => 
   if ((signer as string).toLowerCase() !== relayer.account.address.toLowerCase()) {
     throw new Error(`the sandbox hook trusts permit signer ${signer}, not the relayer ${relayer.account.address}`);
   }
+  await assertPermitFormat(pub, cfg.deployment.kinHook);
   const permitDeadline = Number(windowStart) + cfg.windowLengthSec;
   const proofs = new Map<string, Hex[]>();
   for (const a of assigned) {
@@ -241,6 +242,7 @@ export async function runSandbox(cfg: SandboxConfig, emit: (e: SandboxEvent) => 
         buyer: a.wallet,
         entityId: a.entityId,
         entityCap: BigInt(a.cap),
+        buyerCap: BigInt(a.cap), // each wallet holds enough for the whole limit; only the shared cap stops the rest
         deadline: permitDeadline,
       }),
     );

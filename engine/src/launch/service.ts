@@ -7,19 +7,14 @@ import type { HistoryProvider } from "../data/history";
 import { hex, Rpc } from "../data/rpc";
 import { measureBlockTime } from "../scan/earlyBuyers";
 import type { WalletProfile } from "../types";
-import { assignInstant, INSTANT_METHOD, instantPolicy, minBalanceFor, minFundingFor, signPermit, type PermitAssignment } from "./instant";
+import { LaunchError } from "./errors";
+import { heldAt, settleBlocks } from "./money";
+import { assignInstant, buyerCapFor, fundingSources, INSTANT_METHOD, instantPolicy, minBalanceFor, minFundingFor, poolWalletCap, signPermit, type Candidate, type InstantTiers, type PermitAssignment } from "./instant";
 import { disputeMessage, registrationMessage, permitMessage } from "./registration";
 import type { Dispute, LaunchRecord, LaunchStore } from "./store";
 import { BaseVerifyError, type BaseVerifyClient, type VerifyOutcome } from "../verify/baseVerify";
 
-export class LaunchError extends Error {
-  constructor(
-    message: string,
-    readonly status = 400,
-  ) {
-    super(message);
-  }
-}
+export { LaunchError };
 
 export interface LaunchDeps {
   store: LaunchStore;
@@ -323,6 +318,8 @@ export class LaunchService {
         freshMaxNonce: rec.tiers.freshMaxNonce,
         freshMaxAgeHours: rec.tiers.freshMaxAgeHours ?? 0,
         minFundingWei: minFundingFor(BigInt(rec.tiers.capWei)).toString(),
+        settleHours: rec.tiers.settleHours ?? 0,
+        poolWalletCapWei: poolWalletCap(tiersOf(rec)).toString(),
       },
       permitSigner: this.d.permitSigner.address,
       method: {
@@ -342,13 +339,13 @@ export class LaunchService {
   }
 
   /**
-   * Instant launches: trace the wallet's funding now, assign its entity (or return the one it already has), and
-   * sign a KinPermit the hook accepts until `deadline`. A wallet keeps its first assignment: the entity's cap is
-   * pinned onchain by its first buy, so assignments never change once handed out.
+   * Instant launches: trace the wallet's money now, assign its entity, and sign a KinPermit the hook accepts until
+   * `deadline`. The permit covers the traced money only (buyerCap). A wallet keeps its first assignment for good; with
+   * a new signature it can ask again after adding money, and buyerCap rises if the new money traces to the same place.
    *
-   * A first assignment needs the wallet's own signature over permitMessage(): otherwise anyone could trigger it at a
-   * moment of their choosing, for instance just after sending the wallet a transfer. Fetching an existing assignment
-   * again (to refresh the permit) needs no signature: it can't change anything.
+   * Tracing needs the wallet's own signature over permitMessage(): otherwise anyone could trigger it at a moment of
+   * their choosing, for instance just after sending the wallet a transfer. Fetching the permit it already has needs
+   * no signature: it can't change anything.
    */
   async permit(slug: string, walletIn: string, signature?: Hex) {
     if (!isAddress(walletIn)) throw new LaunchError("invalid wallet");
@@ -363,39 +360,54 @@ export class LaunchService {
     if (!signer) throw new LaunchError("PERMIT_SIGNER_KEY is not set on this server", 503);
 
     let assignment = (rec.permits ?? []).find((p) => p.wallet === wallet);
-    if (!assignment) {
-      if (!signature) throw new LaunchError("sign the message from /messages/permit with this wallet to get its limit", 401);
+    let note: string | undefined;
+    if (!assignment && !signature) throw new LaunchError("sign the message from /messages/permit with this wallet to get its limit", 401);
+    if (signature) {
       const ok = await this.d.verify(wallet, permitMessage(slug, wallet, rec.chainId), signature);
       if (!ok) throw new LaunchError("signature does not match wallet", 401);
-      const candidate = await this.traceCandidate(wallet);
-      const { nonce, firstFundedAt } = candidate;
-      // A link is final, and in an empty wallet any stray transfer would look like its funder.
-      const minBalance = minBalanceFor(BigInt(rec.tiers.capWei));
-      if (candidate.balance < minBalance) {
+      const tiers = tiersOf(rec);
+      const spent = assignment ? await this.windowSpent(o, wallet) : 0n;
+      const c = await this.traceCandidate(wallet, tiers, spent);
+      // Every tier needs money to trace, and in an empty wallet any stray transfer would look like its funder.
+      const minBalance = minBalanceFor(tiers.capWei);
+      if (!assignment && c.balance < minBalance) {
         throw new LaunchError(`fund this wallet first: it needs at least ${formatEther(minBalance)} ETH to get a limit`, 409);
       }
       // Assigned under the lock, against every assignment made so far (including ones made while tracing).
-      assignment = this.update(slug, (cur) => {
+      const done = this.update(slug, (cur) => {
         const list = cur.permits ?? [];
-        const again = list.find((p) => p.wallet === wallet);
-        if (again) return again;
-        const tiers = {
-          capWei: BigInt(cur.tiers.capWei),
-          freshPoolCapWei: BigInt(cur.tiers.freshPoolCapWei),
-          freshMaxNonce: cur.tiers.freshMaxNonce,
-          freshMaxAgeHours: cur.tiers.freshMaxAgeHours ?? 0,
-          minFundingWei: minFundingFor(BigInt(cur.tiers.capWei)),
-        };
-        const a = assignInstant(slug, list, candidate, tiers, this.now(), this.d.excluded);
-        const rowNew: PermitAssignment = { wallet, ...a, at: this.now(), nonce, ...(firstFundedAt !== undefined ? { firstFundedAt } : {}) };
-        cur.permits = [...list, rowNew];
-        return rowNew;
+        const i = list.findIndex((p) => p.wallet === wallet);
+        const have = list[i];
+        const a = assignInstant(slug, list.filter((p) => p !== have), c, tiers, this.now(), this.d.excluded);
+        const buyerCap = buyerCapFor(slug, a, c, tiers);
+        if (!have) {
+          const row: PermitAssignment = {
+            wallet,
+            ...a,
+            buyerCap: buyerCap.toString(),
+            at: this.now(),
+            nonce: c.nonce,
+            ...(c.firstFundedAt !== undefined ? { firstFundedAt: c.firstFundedAt } : {}),
+          };
+          cur.permits = [...list, row];
+          return { row };
+        }
+        if (a.entityId !== have.entityId) return { row: have, note: "The added money traces somewhere else than this wallet's first limit, so the limit stays as it was." };
+        if (buyerCap <= BigInt(have.buyerCap ?? "0")) return { row: have, note: "Nothing new to add: this wallet's limit already covers its traced money." };
+        // Everything ever traced stays on record, so a wallet can't drop a funder by asking again.
+        const row: PermitAssignment = { ...have, buyerCap: buyerCap.toString(), updatedAt: this.now(), ...mergeEvidence(have, a) };
+        cur.permits = list.map((p, j) => (j === i ? row : p));
+        return { row };
       });
+      assignment = done.row;
+      note = done.note;
     }
+    if (!assignment) throw new LaunchError("no limit for this wallet yet", 409);
 
     // Valid until the window closes: the assignment never changes and the permit only works for this wallet, so a
     // wallet that has its permit can still buy if the engine goes offline later in the window.
     const deadline = o.windowEnd;
+    const buyerCap = assignment.buyerCap ?? "0";
     const proof = await signPermit(signer, {
       chainId: rec.chainId,
       hook: o.key.hooks,
@@ -403,15 +415,16 @@ export class LaunchService {
       buyer: wallet,
       entityId: assignment.entityId,
       entityCap: BigInt(assignment.cap),
+      buyerCap: BigInt(buyerCap),
       deadline,
     });
     const members = (this.get(slug).permits ?? []).filter((p) => p.entityId === assignment!.entityId).length;
     const all = this.get(slug).permits ?? [];
-    return { ...assignment, tier: effectiveTier(assignment, all), deadline, proof, entityMembers: members };
+    return { ...assignment, buyerCap, tier: effectiveTier(assignment, all), deadline, proof, entityMembers: members, ...(note ? { note } : {}) };
   }
 
   /** A wallet's funding as an instant launch sees it: hop-1/hop-2 edges (exclusions applied later), nonce, first funding. */
-  private async traceCandidate(wallet: Address) {
+  private async traceCandidate(wallet: Address, tiers: InstantTiers, spent = 0n): Promise<Candidate & { balance: bigint }> {
     const rpc = this.d.rpc();
     const code = await rpc.call<Hex>("eth_getCode", [wallet, "latest"]);
     if (code !== "0x" && !code.startsWith("0xef0100")) {
@@ -421,7 +434,8 @@ export class LaunchService {
     const blockTime = await measureBlockTime(rpc, head);
     const windowBlocks =
       blockTime > 0 && this.d.fundingWindowHours > 0 ? BigInt(Math.ceil((this.d.fundingWindowHours * 3600) / blockTime)) : head;
-    const traced = await traceFunding(this.d.history(rpc), [{ wallet, beforeBlock: head }], {
+    const history = this.d.history(rpc);
+    const traced = await traceFunding(history, [{ wallet, beforeBlock: head }], {
       windowBlocks,
       excluded: this.d.excluded,
       maxHops: 2,
@@ -429,22 +443,73 @@ export class LaunchService {
       rpc,
     });
     const nonce = Number(BigInt(await rpc.call<Hex>("eth_getTransactionCount", [wallet, "latest"])));
-    const balance = BigInt(await rpc.call<Hex>("eth_getBalance", [wallet, "latest"]));
+    // Same block as the trace: money that lands in between isn't in either.
+    const balance = BigInt(await rpc.call<Hex>("eth_getBalance", [wallet, hex(head)]));
+    // The transfer index can run behind the chain. Money from the last minute that it doesn't show yet can't be
+    // traced, so ask again rather than decide without it. (rpc-scan reads the chain itself.)
+    if (history.name !== "rpc-scan" && head > INDEX_LAG_BLOCKS) {
+      const since = head - INDEX_LAG_BLOCKS;
+      const before = BigInt(await rpc.call<Hex>("eth_getBalance", [wallet, hex(since)]));
+      const seen = [...traced.edges, ...traced.serviceEdges]
+        .filter((e) => e.hop === 1 && !e.asset && e.blockNumber > since)
+        .reduce((t, e) => t + e.value, 0n);
+      if (balance > before + seen + minBalanceFor(tiers.capWei)) {
+        throw new LaunchError("ETH just arrived in this wallet and Kin can't trace it yet. Try again in a minute.", 409);
+      }
+    }
     // One whole token is the least that counts: 1 unit of USDC must not make its sender a funder.
     const tokenFloors: Record<string, bigint> = {};
     for (const t of this.d.fundingTokens ?? []) {
       const decimals = Number(BigInt(await rpc.call<Hex>("eth_call", [{ to: t, data: "0x313ce567" }, "latest"])));
       tokenFloors[t.toLowerCase()] = 10n ** BigInt(decimals);
     }
-    return {
+    const c = {
       wallet,
       nonce,
       balance,
+      spent,
       tokenFloors,
       firstFundedAt: traced.firstFundedAt.get(wallet.toLowerCase()),
       edges: traced.edges,
       serviceEdges: traced.serviceEdges,
     };
+    const settled = tiers.settleHours ? await this.settledMoney(rpc, head, c, tiers.settleHours) : undefined;
+    return { ...c, ...(settled !== undefined ? { settled } : {}) };
+  }
+
+  /**
+   * How much of the wallet's balance was already held `hours` ago: by the wallet itself (less what it has since spent
+   * here), or by a sender on record, for what that sender has sent since. Everything else is new money.
+   */
+  private async settledMoney(rpc: Rpc, head: bigint, c: Candidate & { balance: bigint; spent: bigint }, hours: number): Promise<bigint> {
+    const { balance, spent } = c;
+    const { timestamp } = await rpc.call<{ timestamp: Hex }>("eth_getBlockByNumber", [hex(head), false]);
+    const blocks = await settleBlocks(rpc, head, Number(BigInt(timestamp)), hours);
+    if (!blocks) return 0n; // the chain itself is younger than that
+    const cutoff = blocks[0]!;
+    const own = await heldAt(rpc, c.wallet, blocks);
+    let total = own > spent ? own - spent : 0n;
+    const { sources } = fundingSources(c, this.d.excluded);
+    const direct = sources.filter((x) => x.hop === 1).map((x) => x.address.toLowerCase());
+    const parts = await Promise.all(
+      direct.map(async (f) => {
+        const recent = c.edges.filter((e) => e.hop === 1 && !e.asset && e.from.toLowerCase() === f && e.blockNumber > cutoff);
+        if (recent.length === 0) return 0n;
+        const sent = recent.reduce((t, e) => t + e.value, 0n);
+        const first = recent.reduce((t, e) => (e.blockNumber < t ? e.blockNumber : t), head);
+        // Checked up to its first transfer: after that the sender rightly holds less.
+        const held = await heldAt(rpc, getAddress(f), blocks.filter((b) => b < first));
+        return held < sent ? held : sent;
+      }),
+    );
+    for (const p of parts) total += p;
+    return total < balance ? total : balance;
+  }
+
+  /** What the hook has recorded this wallet as spending in the window. */
+  private async windowSpent(o: NonNullable<LaunchRecord["onchain"]>, wallet: Address): Promise<bigint> {
+    const data = encodeFunctionData({ abi: kinHookAbi, functionName: "buyerSpent", args: [o.poolId, wallet] });
+    return BigInt(await this.d.rpc().call<Hex>("eth_call", [{ to: o.key.hooks, data }, "latest"]));
   }
 
   /**
@@ -460,16 +525,10 @@ export class LaunchService {
     const have = all.find((p) => p.wallet === wallet);
     const members = (id: Hex, extra: number) => all.filter((p) => p.entityId === id).length + extra;
     if (have) return { ...have, tier: effectiveTier(have, all), assigned: true, entityMembers: members(have.entityId, 0) };
-    const candidate = await this.traceCandidate(wallet);
-    const tiers = {
-      capWei: BigInt(rec.tiers.capWei),
-      freshPoolCapWei: BigInt(rec.tiers.freshPoolCapWei),
-      freshMaxNonce: rec.tiers.freshMaxNonce,
-      freshMaxAgeHours: rec.tiers.freshMaxAgeHours ?? 0,
-      minFundingWei: minFundingFor(BigInt(rec.tiers.capWei)),
-    };
+    const tiers = tiersOf(rec);
+    const candidate = await this.traceCandidate(wallet, tiers);
     const a = assignInstant(slug, all, candidate, tiers, this.now(), this.d.excluded);
-    return { wallet, ...a, nonce: candidate.nonce, assigned: false, entityMembers: members(a.entityId, 1) };
+    return { wallet, ...a, buyerCap: buyerCapFor(slug, a, candidate, tiers).toString(), nonce: candidate.nonce, assigned: false, entityMembers: members(a.entityId, 1) };
   }
 
   /** Every assignment handed out for an instant launch, in order. */
@@ -604,6 +663,33 @@ export class LaunchService {
           : null,
     };
   }
+}
+
+/** Blocks the transfer index is given to catch up (about a minute on Base). */
+const INDEX_LAG_BLOCKS = 30n;
+
+function tiersOf(rec: LaunchRecord): InstantTiers {
+  const capWei = BigInt(rec.tiers.capWei);
+  return {
+    capWei,
+    freshPoolCapWei: BigInt(rec.tiers.freshPoolCapWei),
+    freshMaxNonce: rec.tiers.freshMaxNonce,
+    freshMaxAgeHours: rec.tiers.freshMaxAgeHours ?? 0,
+    minFundingWei: minFundingFor(capWei),
+    settleHours: rec.tiers.settleHours ?? 0,
+  };
+}
+
+/** Union of two traces of one wallet: every transfer, and each sender's largest share. */
+function mergeEvidence(have: PermitAssignment, now: Pick<PermitAssignment, "links" | "sources">) {
+  const links = new Map([...have.links, ...now.links].map((l) => [`${l.txHash}:${l.from}:${l.to}:${l.asset ?? ""}`, l]));
+  const sources = new Map<string, NonNullable<PermitAssignment["sources"]>[number]>();
+  for (const x of [...(have.sources ?? []), ...(now.sources ?? [])]) {
+    const k = `${x.hop}:${x.address}:${x.wei === undefined ? "token" : "eth"}`;
+    const cur = sources.get(k);
+    if (!cur || x.bps > cur.bps) sources.set(k, x);
+  }
+  return { links: [...links.values()], sources: [...sources.values()] };
 }
 
 /** An entity's first wallet is "aged" until another wallet joins it; then all its wallets are "linked". */

@@ -4,6 +4,39 @@ What was built, with which AI tool and prompt, and what was changed by hand. New
 
 ---
 
+## Tue 22 Dec 2026: closing the way around the limit
+
+Tool: AI coding agent. Prompts: "design a system for them not to get a way around the limit", then "Go with your
+recommendation and build". The hole: Kin traced a wallet when it asked for a limit, so a bundler could get limits for
+unrelated-looking wallets and fund them from one place afterwards.
+
+- **Permits cover traced money only** (`KinHook.sol`, `launch/instant.ts`). The permit carries `buyerCap`, the most this
+  wallet may spend in total, checked in the pool next to the entity cap. `proof` is now `[deadline, buyerCap, r, vs]`, so
+  the contracts need a new deployment; the engine checks the hook's `PERMIT_TYPEHASH` and refuses to launch on an old one.
+- **Money needs 3 days of history to earn its own limit** (`launch/money.ts`, `settleHours`). Held by the wallet, or by
+  whoever sent it directly, checked at three points with archive balances. Everything else shares the new-wallet pool.
+  This covers exchange and bridge withdrawals and throwaway chains longer than the trace.
+- **A wallet gets at most a tenth of the pool.**
+- **Shares add up across senders** (`fundingSources`). Before, a payment split so that no sender reached 20% linked
+  nothing. Shares are now of the current balance, so old, busy wallets can't dilute them.
+- **An assignment never changes.** The design had wallets that hadn't bought yet moving to their new funder's group;
+  dropped, because the old permit would stay valid and give the wallet two limits. Asking again raises `buyerCap` only if
+  the new money traces to the same entity.
+- **No limit on money the data source hasn't indexed yet:** the engine says to try again.
+
+`scripts/attacks-local.sh` runs each attack for real over 8 days of chain time (limit 1 ETH): 12 exchange-funded wallets
+got 1 ETH in total; with the held-money rule switched off the same run gives them 12 ETH and fails. Still open, and
+tested as such: 3 wallets with the full amount parked for 4 days got 3 limits.
+
+Also fixed: launching from the form always reverted on a local chain, because with no review period the window started
+before the launch transaction was mined (`launch/onchain.ts`; live chains were not affected).
+
+Checked: contracts 56 tests, engine 75, web type-check and build, sandbox on a local chain (Kin pool 1 of 20, plain pool
+20 of 20). In a browser on a local chain, with a signing wallet: launch from the form, sign for a limit, buy, add ETH and
+check again; and The flow, do it yourself (1 of 3 buys landed). Not deployed, and not tested on Base Sepolia.
+
+---
+
 ## Tue 22 Dec 2026: engine audit, six fixes
 
 Tool: AI coding agent. Prompts: "Deployment is down just audit the code base", then "Fix it all". Reviewed `main` as

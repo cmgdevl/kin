@@ -21,7 +21,7 @@ import {
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { RpcScanHistory } from "../src/data/history";
 import { Rpc } from "../src/data/rpc";
-import { assignInstant, countedFunding, instantFreshPoolId, PERMIT_TYPES, type PermitAssignment } from "../src/launch/instant";
+import { assignInstant, buyerCapFor, fundingSources, instantFreshPoolId, PERMIT_TYPES, poolWalletCap, type PermitAssignment } from "../src/launch/instant";
 import { permitMessage } from "../src/launch/registration";
 import { LaunchError, LaunchService } from "../src/launch/service";
 import { LaunchStore } from "../src/launch/store";
@@ -80,8 +80,8 @@ describe("assignInstant", () => {
   });
 
   test("dust links no one even when the trace can't show the wallet's real money", () => {
-    const from = (c: Partial<Parameters<typeof countedFunding>[0]>) =>
-      countedFunding({ wallet: A(5), edges: [], ...c }, new Set(), parseEther("0.1")).map((l) => l.from);
+    const from = (c: Partial<Parameters<typeof fundingSources>[0]>) =>
+      fundingSources({ wallet: A(5), edges: [], ...c }, new Set()).sources.map((x) => x.address);
     const dust = edge(1, 5, 1, 1n);
     // Funded by an unlabelled exchange (a service): its payment is income, not a link.
     expect(from({ edges: [dust], serviceEdges: [edge(999, 5, 1, parseEther("2"))] })).toEqual([]);
@@ -100,7 +100,7 @@ describe("assignInstant", () => {
 
   test("hiding a funder fails: splitting the payment, tiny funding, cycling your own ETH, paying the funder first", () => {
     const F = A(100);
-    const from = (edges: FundingEdge[]) => countedFunding({ wallet: A(5), edges }, new Set(), parseEther("0.1")).map((l) => l.from);
+    const from = (edges: FundingEdge[]) => fundingSources({ wallet: A(5), edges }, new Set()).sources.map((x) => x.address);
     expect(from(Array.from({ length: 5 }, () => edge(100, 5, 1, parseEther("0.03"))))).toContain(F);
     expect(from([edge(100, 5, 1, parseEther("0.01"))])).toContain(F); // below the minimum, but all it has
     // 5 -> 77 -> 5 with 2 ETH of its own: netted off, so the real funder still counts.
@@ -121,6 +121,51 @@ describe("assignInstant", () => {
     // Young by age: first funded an hour ago with freshMaxAgeHours = 24.
     const young = assignInstant("x", [], { wallet: A(8), nonce: 3, firstFundedAt: 1000, edges: [] }, { ...tiers, freshMaxAgeHours: 24 }, 1000 + 3600, new Set());
     expect(young.tier).toBe("fresh");
+  });
+
+  test("one payment split across many wallets still links: shares add up behind the payers", () => {
+    // Funder 100 pays 6 payers, and each payer sends every wallet a sixth: no single sender is above 17%.
+    const split = (w: number, first: number): FundingEdge[] =>
+      Array.from({ length: 6 }, (_, i) => [edge(first + i, w, 1, parseEther("0.1")), edge(100, first + i, 2, parseEther("5"))]).flat();
+    const one = assignInstant("x", [], { wallet: A(1), nonce: 5, edges: split(1, 200) }, tiers, 0, new Set());
+    // The same payers, and a different set of payers behind the same funder.
+    for (const [w, first] of [[2, 200], [3, 300]] as const) {
+      expect(assignInstant("x", [row(1, one)], { wallet: A(w), nonce: 5, edges: split(w, first) }, tiers, 0, new Set()).entityId).toBe(one.entityId);
+    }
+    // The same payers with nobody known behind them.
+    const blind = (w: number) => split(w, 200).filter((e) => e.hop === 1);
+    const b1 = assignInstant("x", [], { wallet: A(1), nonce: 5, edges: blind(1) }, tiers, 0, new Set());
+    expect(assignInstant("x", [row(1, b1)], { wallet: A(2), nonce: 5, edges: blind(2) }, tiers, 0, new Set()).entityId).toBe(b1.entityId);
+  });
+
+  test("a busy past hides nothing: shares are of the money a wallet holds now", () => {
+    const one = assignInstant("x", [], { wallet: A(1), nonce: 5, edges: [edge(100, 1, 1)] }, tiers, 0, new Set());
+    const busy = [edge(100, 2, 1), edge(999, 2, 1, parseEther("500"))]; // received 500 ETH long ago, spent since
+    const c = { wallet: A(2), nonce: 900, edges: busy, balance: parseEther("0.5") };
+    expect(assignInstant("x", [row(1, one)], c, tiers, 0, new Set()).entityId).toBe(one.entityId);
+  });
+
+  test("money that wasn't held long enough shares the pool; held money gets its own limit, for that amount", () => {
+    const t = { ...tiers, settleHours: 72 };
+    const c = { wallet: A(1), nonce: 9, edges: [], balance: parseEther("2") };
+    const cap = (x: Parameters<typeof assignInstant>[2]) => {
+      const a = assignInstant("x", [], x, t, 0, new Set());
+      return { a, cap: buyerCapFor("x", a, x, t) };
+    };
+    const fresh = cap({ ...c, settled: 0n });
+    expect(fresh.a).toMatchObject({ entityId: instantFreshPoolId("x"), tier: "fresh", newMoney: true });
+    expect(fresh.cap).toBe(poolWalletCap(t));
+    expect(poolWalletCap(t)).toBe(parseEther("0.05")); // a tenth of the 0.5 ETH pool
+    const part = cap({ ...c, settled: parseEther("0.4") });
+    expect(part.a.tier).toBe("aged");
+    expect(part.cap).toBe(parseEther("0.4"));
+    expect(cap({ ...c, settled: parseEther("2") }).cap).toBe(t.capWei);
+    // What it already spent in the window counts towards the total the permit allows.
+    expect(cap({ ...c, spent: parseEther("0.4"), settled: parseEther("0.1") }).cap).toBe(parseEther("0.5"));
+    // A linked wallet's own part of the shared limit is held money too.
+    const linked = assignInstant("x", [row(1, part.a)], { wallet: A(2), nonce: 9, edges: [edge(1, 2, 1)], balance: parseEther("1"), settled: parseEther("0.2") }, t, 0, new Set());
+    expect(linked.tier).toBe("linked");
+    expect(buyerCapFor("x", linked, { wallet: A(2), nonce: 9, edges: [], balance: parseEther("1"), settled: parseEther("0.2") }, t)).toBe(parseEther("0.2"));
   });
 
   test("a wallet linked to a fresh-pool wallet joins the fresh pool (one cap, never a second one)", () => {
@@ -255,14 +300,15 @@ describe("LaunchService instant launch", () => {
     expect(pf.tier).toBe("fresh");
     expect(pf.cap).toBe(parseEther("0.5").toString());
 
-    // The proof is [deadline, r, yParityAndS], signed by the permit signer over exactly this buyer and entity.
-    const [deadlineHex, r, yParityAndS] = p2.proof as [Hex, Hex, Hex];
+    // The proof is [deadline, buyerCap, r, yParityAndS], signed by the permit signer over exactly this buyer and entity.
+    const [deadlineHex, buyerCapHex, r, yParityAndS] = p2.proof as [Hex, Hex, Hex, Hex];
+    expect(BigInt(buyerCapHex)).toBe(BigInt(p2.buyerCap));
     expect(Number(BigInt(deadlineHex))).toBe(p2.deadline);
     const recovered = await recoverTypedDataAddress({
       domain: { name: "KinHook", version: "1", chainId: 31337, verifyingContract: hook },
       types: PERMIT_TYPES,
       primaryType: "KinPermit",
-      message: { poolId, buyer: bundle[1]!.address, entityId: p2.entityId, entityCap: BigInt(p2.cap), deadline: BigInt(p2.deadline) },
+      message: { poolId, buyer: bundle[1]!.address, entityId: p2.entityId, entityCap: BigInt(p2.cap), buyerCap: BigInt(p2.buyerCap), deadline: BigInt(p2.deadline) },
       signature: serializeSignature(compactSignatureToSignature({ r, yParityAndS })),
     });
     expect(recovered).toBe(signer.address);

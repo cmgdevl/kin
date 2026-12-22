@@ -17,6 +17,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { kinHookAbi, kinLaunchFactoryAbi } from "../abi/kin";
 import { chainFor } from "../sandbox/relayer";
 import type { LaunchService } from "./service";
+import { assertPermitFormat } from "./instant";
 import { launchParams } from "../launchParams";
 import { dataDir } from "../paths";
 import { withAdminLock } from "../adminLock";
@@ -122,6 +123,7 @@ async function deployLaunchNow(svc: LaunchService, slug: string, c: Clients) {
     if (signer.toLowerCase() !== want.toLowerCase()) {
       throw new Error(`this hook trusts permit signer ${signer}, but PERMIT_SIGNER_KEY is ${want}`);
     }
+    await assertPermitFormat(c.pub, c.hook);
     svc.setInstantPolicy(slug, policy.json, policy.hash);
     const zero = `0x${"00".repeat(32)}` as Hex;
     commit = { root: zero, evidenceHash: policy.hash, stats: { allowlistedWallets: 0, entities: 0, linkedWallets: 0, freshWallets: 0 }, version: 0 };
@@ -129,7 +131,7 @@ async function deployLaunchNow(svc: LaunchService, slug: string, c: Clients) {
   const head = await c.pub.getBlock();
   // The hook requires windowStart >= (the block that mines this tx) + its review period. A delay equal to the
   // review period would revert by the few seconds it takes to mine, so keep a two-minute margin when the hook has one.
-  const delay = c.minReviewPeriod > 0 ? Math.max(rec.window.delayAfterBuildSec, c.minReviewPeriod + 120) : rec.window.delayAfterBuildSec;
+  const delay = c.minReviewPeriod > 0 ? Math.max(rec.window.delayAfterBuildSec, c.minReviewPeriod + 120) : Math.max(rec.window.delayAfterBuildSec, 5); // the block that mines this comes after `head`
   const windowStart = head.timestamp + BigInt(delay);
   const hash = await c.wallet.writeContract({
     address: c.factory,

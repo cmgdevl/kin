@@ -131,7 +131,7 @@ export interface LaunchView {
   symbol: string;
   createdAt: number;
   registrationClosesAt: number;
-  tiers: { capWei: string; freshPoolCapWei: string; verifiedCapWei: string; freshMaxNonce: number; freshMaxAgeHours?: number };
+  tiers: { capWei: string; freshPoolCapWei: string; verifiedCapWei: string; freshMaxNonce: number; freshMaxAgeHours?: number; settleHours?: number };
   window: { delayAfterBuildSec: number; lengthSec: number; lockSec: number };
   minBalanceWei?: string | null;
   registrations: number;
@@ -166,6 +166,12 @@ export interface Permit {
   entityId: `0x${string}`;
   tier: "linked" | "fresh" | "aged";
   cap: string;
+  /** The most this wallet may spend in the window, in total: the money Kin traced when it asked. */
+  buyerCap: string;
+  /** In the pool because its money arrived too recently, not because the wallet is new. */
+  newMoney?: boolean;
+  /** Set when asking again changed nothing: why. */
+  note?: string;
   deadline: number;
   proof: `0x${string}`[];
   entityMembers: number;

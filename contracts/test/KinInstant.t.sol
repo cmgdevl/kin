@@ -32,7 +32,11 @@ contract KinInstantTest is KinFixture {
 
     // ------------------------------------------------------------------ permits
 
-    function _digest(PoolId id, address buyer, bytes32 entity, uint256 cap, uint64 deadline) internal view returns (bytes32) {
+    function _digest(PoolId id, address buyer, bytes32 entity, uint256 cap, uint256 buyerCap, uint64 deadline)
+        internal
+        view
+        returns (bytes32)
+    {
         bytes32 domain = keccak256(
             abi.encode(
                 keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
@@ -42,21 +46,35 @@ contract KinInstantTest is KinFixture {
                 address(hook)
             )
         );
-        bytes32 structHash = keccak256(abi.encode(hook.PERMIT_TYPEHASH(), PoolId.unwrap(id), buyer, entity, cap, deadline));
+        bytes32 structHash =
+            keccak256(abi.encode(hook.PERMIT_TYPEHASH(), PoolId.unwrap(id), buyer, entity, cap, buyerCap, deadline));
         return keccak256(abi.encodePacked("\x19\x01", domain, structHash));
     }
 
     function _permit(uint256 key, PoolId id, address buyer, bytes32 entity, uint256 cap, uint64 deadline)
         internal
         view
-        returns (KinRouter.Allowance memory a)
+        returns (KinRouter.Allowance memory)
     {
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, _digest(id, buyer, entity, cap, deadline));
+        return _permit(key, id, buyer, entity, cap, cap, deadline);
+    }
+
+    function _permit(
+        uint256 key,
+        PoolId id,
+        address buyer,
+        bytes32 entity,
+        uint256 cap,
+        uint256 buyerCap,
+        uint64 deadline
+    ) internal view returns (KinRouter.Allowance memory a) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, _digest(id, buyer, entity, cap, buyerCap, deadline));
         bytes32 vs = bytes32(uint256(s) | (uint256(v - 27) << 255));
-        bytes32[] memory proof = new bytes32[](3);
+        bytes32[] memory proof = new bytes32[](4);
         proof[0] = bytes32(uint256(deadline));
-        proof[1] = r;
-        proof[2] = vs;
+        proof[1] = bytes32(buyerCap);
+        proof[2] = r;
+        proof[3] = vs;
         a = KinRouter.Allowance({entityId: entity, entityCap: cap, proof: proof});
     }
 
@@ -97,6 +115,43 @@ contract KinInstantTest is KinFixture {
         KinRouter.Allowance memory bigger = _permit(bob, A, 2 * CAP);
         _expectAfterSwapRevert(abi.encodeWithSelector(KinHook.EntityCapMismatch.selector, A, CAP, 2 * CAP));
         _buy(bob, instKey, PER_WALLET, bigger);
+    }
+
+    /// @dev alice's permit for `buyerCap` of the entity's cap.
+    function _walletPermit(address buyer, uint256 buyerCap) internal view returns (KinRouter.Allowance memory) {
+        return _permit(permitSignerKey, instId, buyer, A, CAP, buyerCap, uint64(block.timestamp + 10 minutes));
+    }
+
+    function test_MoneyBeyondTheTracedAmountCannotBeSpent() public {
+        _openWindow();
+        // Traced with 0.2 ETH, topped up afterwards: the entity has room, but this wallet doesn't.
+        KinRouter.Allowance memory p = _walletPermit(alice, 0.2 ether);
+        _expectAfterSwapRevert(abi.encodeWithSelector(KinHook.BuyerCapExceeded.selector, alice, 0.2 ether, 0.3 ether));
+        _buy(alice, instKey, 0.3 ether, p);
+        // The limit is on the wallet's total, not on each buy.
+        _buy(alice, instKey, 0.15 ether, p);
+        _expectAfterSwapRevert(abi.encodeWithSelector(KinHook.BuyerCapExceeded.selector, alice, 0.2 ether, 0.25 ether));
+        _buy(alice, instKey, 0.1 ether, p);
+        _buy(alice, instKey, 0.05 ether, p);
+        assertEq(hook.buyerSpent(instId, alice), 0.2 ether);
+    }
+
+    function test_RefreshedPermitRaisesTheWalletLimitButNotTheEntityCap() public {
+        _openWindow();
+        _buy(alice, instKey, 0.2 ether, _walletPermit(alice, 0.2 ether));
+        _buy(alice, instKey, 0.3 ether, _walletPermit(alice, 0.5 ether)); // cumulative: 0.5 in total
+        _buy(bob, instKey, 0.5 ether, _walletPermit(bob, 1 ether));
+        KinRouter.Allowance memory p = _walletPermit(alice, 1 ether);
+        _expectAfterSwapRevert(abi.encodeWithSelector(KinHook.EntityCapExceeded.selector, A, CAP, 1.1 ether));
+        _buy(alice, instKey, 0.1 ether, p);
+    }
+
+    function test_TamperedWalletLimitReverts() public {
+        _openWindow();
+        KinRouter.Allowance memory p = _walletPermit(alice, 0.1 ether);
+        p.proof[1] = bytes32(uint256(CAP));
+        _expectAfterSwapRevert(abi.encodeWithSelector(KinHook.BadPermit.selector));
+        _buy(alice, instKey, 0.1 ether, p);
     }
 
     function test_ExpiredPermitReverts() public {

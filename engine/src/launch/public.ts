@@ -12,6 +12,7 @@ import type { LaunchRecord } from "./store";
  *   PUBLIC_LAUNCHES_PER_DAY (20)   launches per UTC day, all callers
  *   PUBLIC_LAUNCHES_PER_IP (3)     launches per IP per 24 h
  *   PUBLIC_MAX_CAP_ETH (0.05)      highest limit per buyer a form launch may set
+ *   PUBLIC_SETTLE_HOURS (72)       money held for less than this shares the new-wallet pool (0 turns it off)
  * Window and lock must also fit the hook's limits (deployment file); the window opens after the hook's review period.
  */
 type Runtime = ReturnType<typeof launchRuntime>;
@@ -95,6 +96,7 @@ export async function createPublicLaunch(rt: Runtime, input: PublicLaunchInput, 
       verifiedCapWei: cap.toString(),
       freshMaxNonce: 0,
       freshMaxAgeHours: 168,
+      settleHours: envNum("PUBLIC_SETTLE_HOURS", 72, { min: 0 }),
     },
     // deployLaunch raises the delay to the hook's review period (+2 min).
     window: { delayAfterBuildSec: 0, lengthSec: windowMin * 60, lockSec: lockMin * 60 },

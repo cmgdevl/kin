@@ -57,7 +57,7 @@ export interface LaunchRecord {
   registrationClosesAt: number;
   /** Minimum launch-chain balance a wallet must hold to register (wei); makes mass key registration cost something. */
   minBalanceWei?: string;
-  tiers: { capWei: string; freshPoolCapWei: string; verifiedCapWei: string; freshMaxNonce: number; freshMaxAgeHours?: number };
+  tiers: { capWei: string; freshPoolCapWei: string; verifiedCapWei: string; freshMaxNonce: number; freshMaxAgeHours?: number; settleHours?: number };
   window: { delayAfterBuildSec: number; lengthSec: number; lockSec: number };
   registrations: { wallet: Address; signature: Hex; at: number }[];
   /** Base Verify results: the wallet and a hash of its (account, launch) token. Absent in older records. */

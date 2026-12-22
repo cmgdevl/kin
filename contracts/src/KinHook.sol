@@ -38,9 +38,10 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 /// Proofs use sorted-pair hashing (OpenZeppelin MerkleProof / StandardMerkleTree compatible).
 ///
 /// Instant launches (root == 0) have no allowlist and no registration. The Kin engine traces a buyer's funding
-/// when they buy and signs a short-lived EIP-712 KinPermit(poolId, buyer, entityId, entityCap, deadline) with
-/// `permitSigner`. The router's `proof` field then carries the permit as [deadline, r, vs] (EIP-2098 compact
-/// signature). Every other rule (one running total per entity, cap pinned by the entity's first buy) is the same.
+/// when they buy and signs an EIP-712 KinPermit(poolId, buyer, entityId, entityCap, buyerCap, deadline) with
+/// `permitSigner`. The router's `proof` field then carries the permit as [deadline, buyerCap, r, vs] (EIP-2098 compact
+/// signature). `buyerCap` is the money the engine traced for that wallet: money that arrives later needs a new
+/// permit, and so a new trace. Every other rule (one running total per entity, cap pinned by the entity's first buy) is the same.
 ///
 /// Claims discipline: this makes bundling expensive and visible. It does not stop it.
 contract KinHook is BaseHook, EIP712 {
@@ -141,7 +142,9 @@ contract KinHook is BaseHook, EIP712 {
     address public immutable permitSigner;
 
     bytes32 public constant PERMIT_TYPEHASH =
-        keccak256("KinPermit(bytes32 poolId,address buyer,bytes32 entityId,uint256 entityCap,uint64 deadline)");
+        keccak256(
+            "KinPermit(bytes32 poolId,address buyer,bytes32 entityId,uint256 entityCap,uint256 buyerCap,uint64 deadline)"
+        );
 
     mapping(PoolId => Launch) internal _launches;
     mapping(PoolId => WindowStats) internal _windowStats;
@@ -187,6 +190,7 @@ contract KinHook is BaseHook, EIP712 {
     error ExactInputOnly();
     error NotOnAllowlist();
     error EntityCapExceeded(bytes32 entity, uint256 cap, uint256 attempted);
+    error BuyerCapExceeded(address buyer, uint256 cap, uint256 attempted);
     error EntityCapMismatch(bytes32 entity, uint256 provenCap, uint256 leafCap);
     error WindowNotEnded();
     error AlreadyFinalized();
@@ -322,8 +326,12 @@ contract KinHook is BaseHook, EIP712 {
     }
 
     function _windowBuy(PoolId id, bytes32 root, uint256 paid, bytes calldata hookData) internal {
-        (address buyer, bytes32 entityId, uint256 entityCap) =
-            root == bytes32(0) ? _verifyPermit(id, hookData) : _verifyLeaf(root, hookData);
+        address buyer;
+        bytes32 entityId;
+        uint256 entityCap;
+        uint256 buyerCap = type(uint256).max; // allowlist leaves carry no separate wallet limit
+        if (root == bytes32(0)) (buyer, entityId, entityCap, buyerCap) = _verifyPermit(id, hookData);
+        else (buyer, entityId, entityCap) = _verifyLeaf(root, hookData);
 
         // The first buy of an entity pins its cap; every later leaf for that entity must prove the same cap.
         EntityState storage e = _entities[id][entityId];
@@ -336,6 +344,9 @@ contract KinHook is BaseHook, EIP712 {
         }
         uint256 spent = prevEntity + paid;
         if (spent > entityCap) revert EntityCapExceeded(entityId, entityCap, spent);
+        // A permit covers only the money the engine traced: whatever reaches the wallet later can't be spent on it.
+        uint256 buyerTotal = buyerSpent[id][buyer] + paid;
+        if (buyerTotal > buyerCap) revert BuyerCapExceeded(buyer, buyerCap, buyerTotal);
         e.spent = uint128(spent);
 
         _recordStats(id, buyer, entityId, paid, prevEntity == 0, spent);
@@ -353,23 +364,24 @@ contract KinHook is BaseHook, EIP712 {
         if (!MerkleProof.verify(proof, root, leaf)) revert NotOnAllowlist();
     }
 
-    /// @dev Instant launches: `proof` is [deadline, r, vs], a KinPermit signed by `permitSigner` for this pool and
+    /// @dev Instant launches: `proof` is [deadline, buyerCap, r, vs], a KinPermit signed by `permitSigner` for this pool and
     ///      exactly this buyer (the router writes its own msg.sender as the buyer, so a permit can't be reused by
     ///      another wallet).
     function _verifyPermit(PoolId id, bytes calldata hookData)
         internal
         view
-        returns (address buyer, bytes32 entityId, uint256 entityCap)
+        returns (address buyer, bytes32 entityId, uint256 entityCap, uint256 buyerCap)
     {
         bytes32[] memory p;
         (buyer, entityId, entityCap, p) = abi.decode(hookData, (address, bytes32, uint256, bytes32[]));
-        if (p.length != 3) revert BadPermit();
+        if (p.length != 4) revert BadPermit();
         uint64 deadline = uint64(uint256(p[0]));
         if (block.timestamp > deadline) revert PermitExpired(deadline);
+        buyerCap = uint256(p[1]);
         bytes32 digest = _hashTypedDataV4(
-            keccak256(abi.encode(PERMIT_TYPEHASH, PoolId.unwrap(id), buyer, entityId, entityCap, deadline))
+            keccak256(abi.encode(PERMIT_TYPEHASH, PoolId.unwrap(id), buyer, entityId, entityCap, buyerCap, deadline))
         );
-        (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest, p[1], p[2]);
+        (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest, p[2], p[3]);
         if (err != ECDSA.RecoverError.NoError || signer != permitSigner || signer == address(0)) revert BadPermit();
     }
 

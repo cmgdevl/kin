@@ -49,13 +49,13 @@ const TIERS = [
   },
   {
     fig: "fresh",
-    title: "New wallets share one pool",
-    body: "A wallet with no history yet, or one funded more recently than the launch allows, joins a single pool shared by every new wallet. A farm of fresh wallets can't multiply its limit.",
+    title: "New wallets and new money share one pool",
+    body: "A wallet with no history yet, or one whose ETH only just arrived from an exchange or bridge, joins a single pool, and each wallet gets at most a tenth of it. A farm of fresh wallets can't multiply its limit.",
   },
   {
     fig: "own",
     title: "Everyone else gets their own",
-    body: "A wallet with no funding link to another buyer is its own entity, with the full limit.",
+    body: "A wallet with no funding link to another buyer is its own entity, with its own limit for the ETH it already held.",
   },
 ];
 

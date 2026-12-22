@@ -196,6 +196,6 @@ async function instantBuy(a: PrivateKeyAccount, eth: string) {
 const instOut: string[] = [];
 for (const b of instBundle) instOut.push(`bundle ${await instantBuy(b, "0.004")}`); // 3 x 0.004 > one 0.01 cap
 instOut.push(`aged ${await instantBuy(instAged, "0.005")}`);
-instOut.push(`fresh ${await instantBuy(instFresh, "0.003")}`);
+instOut.push(`fresh ${await instantBuy(instFresh, "0.001")}`);
 console.log(`[${inst}] permit buys:`, instOut.join(", "));
 

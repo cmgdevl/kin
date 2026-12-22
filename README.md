@@ -8,7 +8,7 @@ Splitting money across ten wallets no longer buys ten times more.
 **[Live site](https://kinverse.vercel.app)** (Base Sepolia, test ETH) · [Test it in 10 minutes](TEST.md) · [Run it locally](#run-it-locally)
 
 - **Stack:** Solidity and Foundry (Uniswap v4 hook), Bun engine, Next.js on Vercel, Base Sepolia
-- **Proof:** 53 contract tests and 72 engine tests; 3 linked wallets tried to buy the full limit and only 1 buy landed
+- **Proof:** 56 contract tests and 75 engine tests; 3 linked wallets tried to buy the full limit and only 1 buy landed
 
 ---
 
@@ -86,19 +86,31 @@ Launches run in one of two modes:
 | Rule | Who | Their limit |
 |---|---|---|
 | Linked | A wallet funded by an earlier buyer, or by the same wallet as an earlier buyer, within two transfers | One limit for the whole group |
-| New | A wallet with no history yet, or one funded more recently than the launch allows | One pool shared by every new wallet, so a farm of fresh wallets can't multiply its limit |
-| Everyone else | No funding link to another buyer | Their own full limit |
+| New | A wallet with no history yet, one first funded more recently than the launch allows, or one whose money only just arrived | One pool shared by all of them, at most a tenth per wallet, so a farm of fresh wallets can't multiply its limit |
+| Everyone else | No funding link to another buyer | Their own limit, for the money they already held |
 
 Exchanges and bridges are left out of the trace on purpose, so two people who withdrew from the same exchange are
 not linked. Kin's test-ETH faucet is treated the same way. Beyond the labelled list, any funder that is a contract or
 has sent 10,000 or more transactions (an exchange hot wallet, a public faucet) counts as a public service and links
 no one.
 
-On instant launches a link is final, so a sender has to be a real funder. In total it must have sent at least a tenth
-of the launch's limit and 20% of the wallet's money, or half of that money whatever the amount. "The wallet's money" is
-what it received or what it holds, whichever is larger, so sending someone dust can't pull them into your group. Only
-the wallet itself can ask for its limit: the first request needs its signature, and a wallet holding at least 1% of the
-limit. These rules are in each launch's policy file, whose hash is onchain.
+On instant launches a link is final, so it takes a real share of the money: two wallets are linked if the same senders
+are behind at least 20% of both wallets' money and that part is at least a tenth of the launch's limit, or behind half of
+both whatever the amount. Sending someone dust can't pull them into your group, and shares add up across senders, so
+splitting one payment over many wallets hides nothing. Only the wallet itself can ask for its limit: that needs its
+signature, and a balance of at least 1% of the limit. These rules are in each launch's policy file, whose hash is onchain.
+
+### A limit belongs to money, not to a wallet
+
+- **A permit covers the money Kin traced.** It carries two limits, the group's and the wallet's own (`buyerCap`), and
+  the pool enforces both. ETH sent to the wallet afterwards can't be spent on it: the wallet has to ask again, and Kin
+  then sees who sent it. A wallet never changes group, because a permit already signed stays usable.
+- **New money shares the new-wallet pool.** ETH earns a limit of its own only if the wallet, or the wallet that sent it
+  directly, already held it 3 days ago (set per launch, shown before you buy). ETH straight from an exchange, a bridge
+  or a chain of throwaway wallets has no history to trace, and can't be told apart from a bundler's.
+- **No one can empty the pool alone.** Each wallet gets at most a tenth of it.
+
+`./engine/scripts/attacks-local.sh` tries every known way around the limit against the real contracts and engine.
 
 ## What you can do on the site
 
@@ -183,7 +195,7 @@ Hook limits: window 5 minutes to 24 hours, lock up to 7 days, review period 30 m
 | POST | `/launches` | `{name, symbol, capEth, windowMin, lockMin, creator?}`: create and deploy a launch |
 | GET | `/launches/:slug` | One launch |
 | GET | `/launches/:slug/messages/permit?wallet=` | The exact text a wallet signs to ask for its limit |
-| POST | `/launches/:slug/permit` | `{wallet, signature}`: trace funding now, return the entity and a signed permit. The signature is needed for a wallet's first request only |
+| POST | `/launches/:slug/permit` | `{wallet, signature}`: trace funding now, return the entity and a signed permit with the group's and the wallet's own limit. The signature is needed for a wallet's first request, and to ask again after adding ETH |
 | GET | `/launches/:slug/permits` | Every limit handed out in the launch, with the funding transfers behind it |
 | GET | `/launches/:slug/preview/:wallet` | The entity a wallet would get now (nothing saved) |
 | GET | `/wallets/:wallet` | Every launch a wallet has a limit in |
@@ -213,8 +225,11 @@ before the window instead.)
 
 What Kin does not do, today:
 
-- **Catch every bundler.** Wallets each funded from a different exchange or bridge look unrelated. Kin makes
-  bundling cost more and makes it visible; it does not make it impossible.
+- **Catch every bundler.** Someone who parks the full amount in every wallet, from separate sources, more than 3 days
+  ahead still gets a limit for each. Kin makes bundling cost capital and time and makes it visible; it does not make it
+  impossible. Only proof of personhood closes that.
+- **Treat every honest buyer alike.** Someone who withdrew from an exchange, or sold a token, in the last 3 days shares
+  the new-wallet pool.
 - **Know who is a person.** A funding link is evidence, not identity: two friends paid by the same wallet share
   one limit.
 - **Order buys inside the window, or limit trading after it.** Earlier buys get a better price, and once the window
@@ -225,8 +240,8 @@ What Kin does not do, today:
 
 | Piece | State |
 |---|---|
-| Contracts | 53 tests pass (`cd contracts && forge test`), 12 of them for instant-launch permits. Deployed to Base Sepolia (addresses above) |
-| Engine | 72 tests pass (`cd engine && bun test`), including launch-backend and instant-launch integration tests on a local chain |
+| Contracts | 56 tests pass (`cd contracts && forge test`), 15 of them for instant-launch permits. The Base Sepolia addresses above are the 9 Nov 2026 version, before permits carried the wallet's own limit: this code needs a new deployment, and the engine refuses to launch on the old one |
+| Engine | 75 tests pass (`cd engine && bun test`), including launch-backend and instant-launch integration tests on a local chain |
 | Instant launches on Base Sepolia | Live. Demo launches are kept open around the clock; launches created from the site deploy in about 6 seconds |
 | The flow, do it yourself | Verified end to end in a browser on Base Sepolia (9 Nov 2026, 42 s): 3 wallets funded from one, linked into one entity, each tried to buy the full 0.0001 ETH limit; 1 buy landed, 2 reverted with `EntityCapExceeded`, 0.0001 ETH recorded by the hook for the group. On a normal pool all 3 would land |
 | The flow, at scale (sandbox) | Run on Base Sepolia (9 Nov 2026): every wallet tries to buy the group's whole limit; Kin pool 1 of 20 buys, plain pool 20 of 20. The refused buys revert with `EntityCapExceeded(entity, 0.00002 ETH cap, 0.00004 ETH attempted)` |
@@ -280,7 +295,7 @@ Against Base Sepolia instead (needs `DEPLOYER_PRIVATE_KEY` in `contracts/.env`):
 4. **Launches.** From the site's launch form, or the admin CLI:
    `bun run src/launch/admin.ts create-instant <slug> <name> <symbol> [capEth] …`.
 
-Useful engine settings: `DEMO_LAUNCHES`, `PUBLIC_LAUNCHES`, `PUBLIC_LAUNCHES_PER_DAY` (20), `PUBLIC_LAUNCHES_PER_IP`
+Useful engine settings: `DEMO_LAUNCHES`, `PUBLIC_LAUNCHES`, `PUBLIC_LAUNCHES_PER_DAY` (20), `PUBLIC_SETTLE_HOURS` (72, needs an RPC with 3 days of past balances), `PUBLIC_LAUNCHES_PER_IP`
 (3), `FAUCET_DRIP_ETH` (0.0005), `FAUCET_DAILY_DRIPS` (60), `SANDBOX_MAX_RUNS_PER_DAY` (12). All are documented at the
 top of the file that reads them.
 
