@@ -23,7 +23,7 @@ import {
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { kinRouterAbi } from "../src/abi/kin";
-import { registrationMessage } from "../src/launch/registration";
+import { registrationMessage, permitMessage } from "../src/launch/registration";
 import { adminClients, deployLaunch, finalizeLaunch } from "../src/launch/onchain";
 import { launchRuntime } from "../src/runtime";
 import { chainFor } from "../src/sandbox/relayer";
@@ -177,7 +177,8 @@ await setBalance(instFresh.address, "1");
 while ((await now()) < instOnchain.windowStart) await Bun.sleep(1000);
 const instKey = instOnchain.key;
 async function instantBuy(a: PrivateKeyAccount, eth: string) {
-  const permit = await post(`/launches/${inst}/permit`, { wallet: a.address });
+  const signature = await a.signMessage({ message: permitMessage(inst, a.address, 31337) });
+  const permit = await post(`/launches/${inst}/permit`, { wallet: a.address, signature });
   try {
     const hash = await wc(a).writeContract({
       address: dep.kinRouter,

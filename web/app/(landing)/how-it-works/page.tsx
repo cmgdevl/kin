@@ -27,7 +27,7 @@ const STEPS = [
   {
     icon: "M8 8a3 3 0 1 1 0 .01M16 16a3 3 0 1 1 0 .01M10.4 10.4l3.2 3.2",
     title: "Kin traces the buyer",
-    body: "When a wallet asks to buy, Kin's engine looks at where its ETH came from, up to two transfers back, and puts it in an entity. No sign-up, nothing to sign.",
+    body: "When a wallet asks to buy, Kin's engine looks at where its ETH came from, up to two transfers back, and puts it in an entity. No sign-up: the wallet signs one free message to ask for its limit.",
   },
   {
     icon: "M4 17 9.5 11.5l3.5 3.5L20 8M15 8h5v5",

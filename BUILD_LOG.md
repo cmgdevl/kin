@@ -4,6 +4,38 @@ What was built, with which AI tool and prompt, and what was changed by hand. New
 
 ---
 
+## Tue 22 Dec 2026: engine audit, six fixes
+
+Tool: AI coding agent. Prompts: "Deployment is down just audit the code base", then "Fix it all". Reviewed `main` as
+deployed on 9 Nov; the instant-launch code from 8 and 9 Nov had not been reviewed before.
+
+- **Dust could take a buyer's limit** (`launch/instant.ts`, `launch/service.ts`). Any incoming transfer counted as a
+  funding link and anyone could request any wallet's limit, so sending a victim 1 wei and then asking for their limit put
+  them in the sender's entity for good. Now a sender counts as a funder only if in total it sent at least a tenth of the
+  cap and 20% of the wallet's money (received or held, whichever is larger), or half of it whatever the amount. A first
+  assignment needs the wallet's signature (`GET /launches/:slug/messages/permit`, `POST .../permit {wallet, signature}`)
+  and a balance of at least 1% of the cap.
+- **Unlabelled exchanges two transfers back could link strangers** (`cluster/funding.ts`), found while fixing the above.
+  The 10,000-transaction check skipped any source seen paying one funder, which is every source when wallets are traced
+  one at a time, as instant launches do. Every source is checked now.
+- **The committed policy described a different rule.** Instant launches published the allowlist engine's weighted rule
+  but merged on any shared funder within two transfers. The policy file now states the exact instant rule. Two rules
+  drafted for these fixes were dropped in self-review because they gave bundlers a cheap way out: ignoring transfers
+  sent after the sender got its limit (fund the next wallet afterwards), and not linking on a funder two transfers back
+  (put one throwaway wallet in between).
+- **Reverted transfers counted as funding** with Blockscout as the history provider (`data/history.ts`). Skipped now.
+- **A receipt timeout could lose or duplicate a launch** (`launch/onchain.ts`, `launch/public.ts`). The createLaunch
+  hash is saved before waiting; a retry resolves that transaction (mined, pending or dropped) before sending another,
+  and a launch whose transaction was sent is kept and confirmed in the background instead of deleted.
+- **A failing plain twin stopped the demo keeper** from scheduling the next window (`launch/demo.ts`). It no longer
+  blocks scheduling, and is given up after three failures.
+
+Site copy corrected where it said there is nothing to sign. Checked: engine 72
+tests (10 new), web type-check and build, sandbox on a local chain (Kin pool 1 of 20, plain pool 20 of 20). Not deployed:
+the hosted engine on Railway no longer exists.
+
+---
+
 ## D5, Mon 9 Nov 2026: live end to end (Railway + Vercel), The flow, Kin Scan for every token
 
 Tool: AI coding agent (Claude Code). Prompts, in the owner's words: the site should "work end to end, not try to

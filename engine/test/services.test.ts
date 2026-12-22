@@ -51,3 +51,16 @@ test("wallets funded by an exchange hot wallet are not linked; wallets funded by
   const clusters = clusterByFunding(wallets, edges, { maxHops: 2, excluded: new Set() });
   expect(clusters.map((c) => c.members.map((m) => m.toLowerCase()).sort())).toEqual([[W3.toLowerCase(), W4.toLowerCase()]]);
 });
+
+test("tracing one wallet: a hot wallet two transfers back is still recognised, and its payment is kept as income", async () => {
+  const rpc = new Rpc(`http://127.0.0.1:${server.port}`);
+  const [F, W] = [a(0xf1), a(0xf2)];
+  const list = [transfer(HOT, F, 1), transfer(F, W, 2)];
+  const { edges, serviceEdges } = await traceFunding(
+    { ...history, incomingNative: async (to) => list.filter((t) => t.to === to) },
+    [{ wallet: W, beforeBlock: 1_000n }],
+    { windowBlocks: 1_000n, excluded: new Set(), maxHops: 2, rpc },
+  );
+  expect(edges.map((e) => e.from)).toEqual([F]);
+  expect(serviceEdges.map((e) => [e.from, e.hop])).toEqual([[HOT, 2]]);
+});

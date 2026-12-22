@@ -35,7 +35,13 @@ export async function traceFunding(
   history: HistoryProvider,
   targets: { wallet: Address; beforeBlock: bigint }[],
   opts: TraceOptions,
-): Promise<{ edges: FundingEdge[]; lastFundedAt: Map<string, number>; firstFundedAt: Map<string, number> }> {
+): Promise<{
+  edges: FundingEdge[];
+  /** Payments from services: they link no one (so they are not in `edges`), but they are part of what a wallet received. */
+  serviceEdges: FundingEdge[];
+  lastFundedAt: Map<string, number>;
+  firstFundedAt: Map<string, number>;
+}> {
   const limit = opts.perAddressLimit ?? 10;
   const floor0 = (b: bigint) => (b < 0n ? 0n : b);
   const tokens = opts.fundingTokens ?? [];
@@ -94,7 +100,8 @@ export async function traceFunding(
     const hop2 = await Promise.all(
       [...funderFirst].map(([f, bn]) => incoming(getAddress(f), floor0(bn - opts.windowBlocks), bn, false)),
     );
-    // Only a source that paid two or more funders can link anyone, so only those need checking.
+    // Only a source that paid two or more funders can link anyone, so only those need checking. A trace of one wallet
+    // (instant launches) is compared with other traces later, so there every source is checked.
     const paid = new Map<string, Set<string>>();
     hop2.forEach((list) =>
       list.forEach((t) => {
@@ -102,11 +109,12 @@ export async function traceFunding(
         paid.set(k, (paid.get(k) ?? new Set()).add(t.to.toLowerCase()));
       }),
     );
-    await Promise.all([...paid].filter(([, to]) => to.size > 1).map(async ([k]) => (await isService(k)) && services.add(k)));
+    await Promise.all([...paid].filter(([, to]) => targets.length === 1 || to.size > 1).map(async ([k]) => (await isService(k)) && services.add(k)));
     hop2.forEach((list) => list.forEach((t) => edges.push({ ...t, hop: 2 })));
   }
+  const serviceEdges = edges.filter((e) => services.has(e.from.toLowerCase()));
   if (services.size) edges = edges.filter((e) => !services.has(e.from.toLowerCase()));
-  return { edges, lastFundedAt, firstFundedAt };
+  return { edges, serviceEdges, lastFundedAt, firstFundedAt };
 }
 
 /** A contract (not a 7702-delegated EOA), or a wallet that has sent at least `minNonce` transactions. */

@@ -113,6 +113,19 @@ export class AlchemyHistory implements HistoryProvider {
   }
 }
 
+/**
+ * Blockscout reports a transaction's outcome as `status` ("ok" | "error") and `result` ("success" or an error such as
+ * "Reverted"), and an internal transaction's as `success` (boolean) and `error`. Anything marked failed moved nothing.
+ */
+export type BlockscoutOutcome = { status?: string | null; result?: string | null; success?: boolean | null; error?: string | null };
+export function blockscoutSucceeded(it: BlockscoutOutcome): boolean {
+  if (it.status != null && it.status !== "ok") return false;
+  if (it.result != null && it.result !== "success") return false;
+  if (it.success === false) return false;
+  if (it.error != null && it.error !== "") return false;
+  return true;
+}
+
 /** Blockscout REST API v2 at BLOCKSCOUT_API_URL (e.g. the Base instance's https://<host>/api/v2). */
 export class BlockscoutHistory implements HistoryProvider {
   readonly name = "blockscout";
@@ -148,7 +161,7 @@ export class BlockscoutHistory implements HistoryProvider {
       block_number?: number;
       block?: number;
       timestamp: string;
-    };
+    } & BlockscoutOutcome;
     const out: IncomingTransfer[] = [];
     for (const [kind, internal] of [["transactions", false], ["internal-transactions", true]] as const) {
       let next = "";
@@ -165,6 +178,8 @@ export class BlockscoutHistory implements HistoryProvider {
             break;
           }
           if (!it.to || it.to.hash.toLowerCase() !== address.toLowerCase() || BigInt(it.value) === 0n) continue;
+          // A reverted transfer moved no ETH: it must never become a funding link.
+          if (!blockscoutSucceeded(it)) continue;
           out.push({
             from: getAddress(it.from.hash),
             to: getAddress(it.to.hash),

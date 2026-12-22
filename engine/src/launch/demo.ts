@@ -5,7 +5,7 @@ import { kinLaunchFactoryAbi } from "../abi/kin";
 import { envNum, envStr } from "../env";
 import { launchParams } from "../launchParams";
 import type { launchRuntime } from "../runtime";
-import { adminClients, deployLaunch, withAdminLock } from "./onchain";
+import { adminClients, deployLaunch, resolveSentTx, withAdminLock } from "./onchain";
 
 /**
  * Demo keeper (DEMO_LAUNCHES=1): keeps an instant launch window open at all times, so anyone testing Kin (judges
@@ -49,6 +49,25 @@ export function startDemoKeeper(rt: Runtime, log = console.log) {
     return f ? (getAddress(f) as Address) : null;
   })();
   let busy = false;
+  /** Failed twin attempts per launch; after MAX_TWIN_TRIES the twin is given up (the launch itself is unaffected). */
+  const twinFailures = new Map<string, number>();
+  const MAX_TWIN_TRIES = 3;
+
+  const recordTwin = (slug: string, hash: Hex, rcpt: { logs: Parameters<typeof parseEventLogs>[0]["logs"] }) => {
+    const [ev] = parseEventLogs({ abi: kinLaunchFactoryAbi, logs: rcpt.logs, eventName: "LaunchCreated" });
+    const k = ev!.args.key;
+    rt.store.update(slug, (r) => {
+      r.plainTwin = {
+        poolId: ev!.args.id as Hex,
+        key: { currency0: k.currency0, currency1: k.currency1, fee: k.fee, tickSpacing: k.tickSpacing, hooks: k.hooks },
+        token: ev!.args.token as Address,
+        launchTx: hash,
+      };
+      delete r.pendingTwin;
+      return r;
+    });
+    log(`demo keeper: plain twin for ${slug} (${hash})`);
+  };
 
   /** A hookless pool with the demo launch's token settings; no window or permits apply to it. */
   const deployTwin = async (slug: string) => {
@@ -56,6 +75,16 @@ export function startDemoKeeper(rt: Runtime, log = console.log) {
     const rec = rt.service.get(slug);
     const o = rec.onchain!;
     const c = clients();
+    // A twin sent earlier but never confirmed: resolve it rather than sending a second one.
+    if (rec.pendingTwin) {
+      const r = await resolveSentTx(c, rec.pendingTwin.tx);
+      if (r.state === "pending") return;
+      if (r.state === "mined" && r.rcpt.status === "success") return recordTwin(slug, rec.pendingTwin.tx, r.rcpt);
+      rt.store.update(slug, (x) => {
+        delete x.pendingTwin;
+        return x;
+      });
+    }
     const zero = `0x${"00".repeat(32)}` as Hex;
     const { hash, rcpt } = await withAdminLock(async () => {
     const hash = await c.wallet.writeContract({
@@ -80,21 +109,31 @@ export function startDemoKeeper(rt: Runtime, log = console.log) {
       chain: c.wallet.chain,
       account: c.wallet.account,
     });
+    rt.store.update(slug, (x) => {
+      x.pendingTwin = { tx: hash };
+      return x;
+    });
     return { hash, rcpt: await c.pub.waitForTransactionReceipt({ hash }) };
     });
-    if (rcpt.status !== "success") throw new Error(`plain twin reverted: ${hash}`);
-    const [ev] = parseEventLogs({ abi: kinLaunchFactoryAbi, logs: rcpt.logs, eventName: "LaunchCreated" });
-    const k = ev!.args.key;
-    rt.store.update(slug, (r) => {
-      r.plainTwin = {
-        poolId: ev!.args.id as Hex,
-        key: { currency0: k.currency0, currency1: k.currency1, fee: k.fee, tickSpacing: k.tickSpacing, hooks: k.hooks },
-        token: ev!.args.token as Address,
-        launchTx: hash,
-      };
-      return r;
-    });
-    log(`demo keeper: plain twin for ${slug} (${hash})`);
+    if (rcpt.status !== "success") {
+      rt.store.update(slug, (x) => {
+        delete x.pendingTwin;
+        return x;
+      });
+      throw new Error(`plain twin reverted: ${hash}`);
+    }
+    recordTwin(slug, hash, rcpt);
+  };
+
+  /** Try a twin without letting its failure hold up anything else; give up on it after MAX_TWIN_TRIES. */
+  const tryTwin = async (slug: string) => {
+    try {
+      await deployTwin(slug);
+    } catch (e) {
+      const n = (twinFailures.get(slug) ?? 0) + 1;
+      twinFailures.set(slug, n);
+      log(`demo keeper: plain twin for ${slug} failed (${n}/${MAX_TWIN_TRIES}): ${publicError(e)}`);
+    }
   };
 
   const tick = async () => {
@@ -110,12 +149,12 @@ export function startDemoKeeper(rt: Runtime, log = console.log) {
         await deployLaunch(rt.service, stuck.slug, clients());
         return;
       }
-      // Open demo launches without a plain twin (deployed before twins existed, or the twin failed): add one.
-      const twinless = demos.find((r) => r.onchain && !r.plainTwin && r.onchain.windowEnd > now);
-      if (twinless && plainFactory) {
-        await deployTwin(twinless.slug);
-        return;
-      }
+      // Open demo launches without a plain twin (deployed before twins existed, or the twin failed): add one. A twin
+      // is a nice-to-have: whether it works or not, carry on to keeping the next window scheduled.
+      const twinless = demos.find(
+        (r) => r.onchain && !r.plainTwin && r.onchain.windowEnd > now && (twinFailures.get(r.slug) ?? 0) < MAX_TWIN_TRIES,
+      );
+      if (twinless && plainFactory) await tryTwin(twinless.slug);
       // Only launches with today's settings count: after DEMO_CAP_ETH changes, the next window is deployed right away.
       const current = demos.filter((r) => r.tiers.capWei === s.capWei.toString());
       const latestEnd = Math.max(0, ...current.map((r) => r.onchain!.windowEnd));
@@ -143,7 +182,7 @@ export function startDemoKeeper(rt: Runtime, log = console.log) {
       });
       const o = await deployLaunch(rt.service, slug, clients());
       log(`demo keeper: ${slug} deployed; window ${new Date(o.windowStart * 1000).toISOString()} to ${new Date(o.windowEnd * 1000).toISOString()}`);
-      await deployTwin(slug);
+      await tryTwin(slug);
     } catch (e) {
       log(`demo keeper: ${publicError(e)}`);
     } finally {

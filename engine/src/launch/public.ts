@@ -102,10 +102,53 @@ export async function createPublicLaunch(rt: Runtime, input: PublicLaunchInput, 
   try {
     await deployLaunch(rt.service, slug, c);
   } catch (e) {
-    // Keep nothing half-made: a record without a pool would show as a launch that never opens.
+    // The transaction was sent but not confirmed (e.g. the receipt wait timed out): the pool may already exist, so
+    // keep the record. startDeployResumer confirms it (or redeploys if it was dropped) within a minute or two.
+    if (rt.store.get(slug)?.pendingDeploy) {
+      throw new LaunchError(
+        `Your launch transaction was sent and is still confirming. It will appear at /launch/${slug} shortly.`,
+        504,
+      );
+    }
+    // Nothing was sent: keep nothing half-made, since a record without a pool would show as a launch that never opens.
     rt.store.remove(slug);
     byIp.set(ip, mine.slice(0, -1));
     throw new LaunchError(`The launch could not be deployed: ${publicError(e)}`, 502);
   }
   return rt.service.get(slug);
+}
+
+/**
+ * Finishes launches whose createLaunch was sent but never confirmed: confirms a mined one, waits on a pending one,
+ * and redeploys only one that reverted or was dropped. Only launches made on the site: the demo keeper and the admin
+ * CLI retry their own.
+ */
+export function startDeployResumer(rt: Runtime, log = console.log) {
+  const adminKey = envStr("LAUNCH_ADMIN_KEY") as Hex | undefined;
+  const deploymentPath = envStr("LAUNCH_DEPLOYMENT");
+  if (!adminKey || !deploymentPath || !rt.rpcUrl) return () => {};
+  let busy = false;
+  const tick = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      for (const r of rt.store.list().filter((x) => x.public && x.pendingDeploy && !x.onchain)) {
+        try {
+          const c = adminClients({ rpcUrl: rt.rpcUrl!, chainId: rt.chainId, adminKey, deploymentPath });
+          const o = await deployLaunch(rt.service, r.slug, c);
+          log(`deploy resumer: ${r.slug} confirmed (${o.launchTx})`);
+        } catch (e) {
+          log(`deploy resumer: ${r.slug}: ${publicError(e)}`);
+          // The sent transaction failed and so did the retry: no pool exists, so drop the record.
+          const cur = rt.store.get(r.slug);
+          if (cur && !cur.onchain && !cur.pendingDeploy) rt.store.remove(r.slug);
+        }
+      }
+    } finally {
+      busy = false;
+    }
+  };
+  void tick();
+  const timer = setInterval(tick, 60_000);
+  return () => clearInterval(timer);
 }

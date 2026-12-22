@@ -8,7 +8,9 @@
  *   GET  /launches/:slug/messages/register?wallet=    exact text to sign
  *   GET  /launches/:slug/messages/dispute?wallet=&reason=
  *   POST /launches/:slug/register   {wallet, signature}
- *   POST /launches/:slug/permit     {wallet}          instant launches: trace funding now, return entity + signed permit
+ *   GET  /launches/:slug/messages/permit?wallet=      exact text a wallet signs to get its limit (instant launches)
+ *   POST /launches/:slug/permit     {wallet, signature} instant launches: trace funding now, return entity + signed permit
+ *                                                     (signature needed for the first assignment only)
  *   GET  /launches/:slug/permits                      instant launches: every assignment handed out, with its funding links
  *   GET  /launches/:slug/allowlist                    entries + proofs (the version that is onchain)
  *   GET  /launches/:slug/proof/:wallet
@@ -36,7 +38,7 @@ import { getAddress, isAddress, type Hex } from "viem";
 import { scanOptionsFromEnv } from "./config";
 import { historyFromEnv } from "./data/history";
 import { Rpc } from "./data/rpc";
-import { disputeMessage, registrationMessage } from "./launch/registration";
+import { disputeMessage, registrationMessage, permitMessage } from "./launch/registration";
 import { LaunchError } from "./launch/service";
 import { dataDir } from "./paths";
 import { launchRuntime } from "./runtime";
@@ -45,7 +47,7 @@ import { runSandbox, type SandboxEvent, type SandboxResult } from "./sandbox/rel
 import { scanToken, type ScanResult } from "./scan/scan";
 import { Faucet, FaucetError, faucetFromEnv } from "./faucet";
 import { startDemoKeeper } from "./launch/demo";
-import { createPublicLaunch, publicLaunchesEnabled, type PublicLaunchInput } from "./launch/public";
+import { createPublicLaunch, publicLaunchesEnabled, startDeployResumer, type PublicLaunchInput } from "./launch/public";
 import { envNum, envStr } from "./env";
 import { publicError, redactSecrets } from "./redact";
 
@@ -54,6 +56,7 @@ const CORS = envStr("CORS_ORIGIN") ?? "*";
 const launches = launchRuntime();
 const faucet: Faucet | null = faucetFromEnv();
 if (envStr("DEMO_LAUNCHES") === "1") startDemoKeeper(launches);
+if (publicLaunchesEnabled()) startDeployResumer(launches);
 
 // ------------------------------------------------------------------ helpers
 
@@ -324,6 +327,7 @@ const server = Bun.serve({
           if (!isAddress(w)) return fail(400, "wallet required");
           if (parts[3] === "register") return json({ message: registrationMessage(slug, w, rec.chainId) });
           if (parts[3] === "dispute") return json({ message: disputeMessage(slug, w, rec.chainId, (url.searchParams.get("reason") ?? "").trim()) });
+          if (parts[3] === "permit") return json({ message: permitMessage(slug, w, rec.chainId) });
         }
         if (parts[2] === "verify" && parts[3] === "message" && req.method === "GET") {
           if (rateLimited(`vmsg:${ip}`, 20, 60_000)) return fail(429, "slow down");
@@ -341,8 +345,8 @@ const server = Bun.serve({
         }
         if (parts[2] === "permit" && req.method === "POST") {
           if (rateLimited(`permit:${ip}`, 20, 60_000)) return fail(429, "slow down");
-          const body = (await req.json()) as { wallet: string };
-          return json(await svc.permit(slug, body.wallet));
+          const body = (await req.json()) as { wallet: string; signature?: Hex };
+          return json(await svc.permit(slug, body.wallet, body.signature));
         }
         if (parts[2] === "permits" && req.method === "GET") return json(svc.permits(slug));
         if (parts[2] === "preview" && parts[3] && req.method === "GET") {

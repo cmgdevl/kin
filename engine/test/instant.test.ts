@@ -9,17 +9,20 @@ import {
   http,
   keccak256,
   parseEther,
+  recoverMessageAddress,
   recoverTypedDataAddress,
   compactSignatureToSignature,
   serializeSignature,
   toBytes,
+  type Address,
   type Hex,
   type PublicClient,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { RpcScanHistory } from "../src/data/history";
 import { Rpc } from "../src/data/rpc";
-import { assignInstant, instantFreshPoolId, PERMIT_TYPES, type PermitAssignment } from "../src/launch/instant";
+import { assignInstant, countedFunding, instantFreshPoolId, PERMIT_TYPES, type PermitAssignment } from "../src/launch/instant";
+import { permitMessage } from "../src/launch/registration";
 import { LaunchError, LaunchService } from "../src/launch/service";
 import { LaunchStore } from "../src/launch/store";
 import { chainFor } from "../src/sandbox/relayer";
@@ -27,16 +30,17 @@ import type { FundingEdge } from "../src/types";
 
 const tiers = { capWei: parseEther("1"), freshPoolCapWei: parseEther("0.5"), freshMaxNonce: 0, freshMaxAgeHours: 0 };
 const A = (n: number) => getAddress(`0x${n.toString(16).padStart(40, "0")}`);
-const edge = (from: number, to: number, hop: 1 | 2): FundingEdge => ({
+// A material transfer by default: half the 1 ETH cap.
+const edge = (from: number, to: number, hop: 1 | 2, value = parseEther("0.5"), timestamp = 1): FundingEdge => ({
   from: A(from),
   to: A(to),
   txHash: `0x${(from * 1000 + to).toString(16).padStart(64, "0")}` as Hex,
   blockNumber: 1n,
-  timestamp: 1,
-  value: 1n,
+  timestamp,
+  value,
   hop,
 });
-const row = (wallet: number, a: ReturnType<typeof assignInstant>): PermitAssignment => ({ wallet: A(wallet), ...a, at: 0, nonce: 5 });
+const row = (wallet: number, a: ReturnType<typeof assignInstant>, at = 10_000): PermitAssignment => ({ wallet: A(wallet), ...a, at, nonce: 5 });
 
 describe("assignInstant", () => {
   test("wallets with the same funder share one entity and its cap, whoever buys first", () => {
@@ -49,12 +53,59 @@ describe("assignInstant", () => {
     expect(second.via).toBe(A(100));
   });
 
-  test("a shared funder two hops back links too; a wallet funded by an earlier buyer joins its entity", () => {
+  test("a shared funder two hops back links too; so does funding, or being funded by, an earlier buyer", () => {
     const first = assignInstant("x", [], { wallet: A(1), nonce: 5, edges: [edge(100, 1, 1), edge(200, 100, 2)] }, tiers, 0, new Set());
-    const viaHop2 = assignInstant("x", [row(1, first)], { wallet: A(3), nonce: 5, edges: [edge(300, 3, 1), edge(200, 300, 2)] }, tiers, 0, new Set());
+    const prior = [row(1, first)];
+    const viaHop2 = assignInstant("x", prior, { wallet: A(3), nonce: 5, edges: [edge(300, 3, 1), edge(200, 300, 2)] }, tiers, 0, new Set());
     expect(viaHop2.entityId).toBe(first.entityId);
-    const child = assignInstant("x", [row(1, first)], { wallet: A(4), nonce: 5, edges: [edge(1, 4, 1)] }, tiers, 0, new Set());
+    const parent = assignInstant("x", prior, { wallet: A(100), nonce: 5, edges: [] }, tiers, 0, new Set());
+    expect(parent.entityId).toBe(first.entityId);
+    // Funding the next wallet only after getting a limit is not a way out.
+    const child = assignInstant("x", prior, { wallet: A(4), nonce: 5, edges: [edge(1, 4, 1, parseEther("0.5"), 20_000)] }, tiers, 0, new Set());
     expect(child.entityId).toBe(first.entityId);
+  });
+
+  test("dust links no one, at either hop", () => {
+    const holder = assignInstant("x", [], { wallet: A(1), nonce: 5, edges: [edge(100, 1, 1)] }, tiers, 0, new Set());
+    const cex = new Set([A(999).toLowerCase()]);
+    const real = edge(999, 5, 1, parseEther("2")); // the victim's own money, from an exchange
+    const assign = (edges: FundingEdge[]) => assignInstant("x", [row(1, holder)], { wallet: A(5), nonce: 5, edges }, tiers, 0, cex).entityId;
+    expect(assign([edge(1, 5, 1, 1n), real])).not.toBe(holder.entityId);
+    // Above the 0.1 ETH minimum, but about 9% of what the wallet received.
+    expect(assign([edge(100, 5, 1, parseEther("0.2")), real])).not.toBe(holder.entityId);
+    // The wallet's real funder was dusted by the holder.
+    expect(assign([edge(300, 5, 1), edge(999, 300, 2, parseEther("2")), edge(1, 300, 2, 1n)])).not.toBe(holder.entityId);
+    // A real contribution does link.
+    expect(assign([edge(100, 5, 1, parseEther("1")), real])).toBe(holder.entityId);
+  });
+
+  test("dust links no one even when the trace can't show the wallet's real money", () => {
+    const from = (c: Partial<Parameters<typeof countedFunding>[0]>) =>
+      countedFunding({ wallet: A(5), edges: [], ...c }, new Set(), parseEther("0.1")).map((l) => l.from);
+    const dust = edge(1, 5, 1, 1n);
+    // Funded by an unlabelled exchange (a service): its payment is income, not a link.
+    expect(from({ edges: [dust], serviceEdges: [edge(999, 5, 1, parseEther("2"))] })).toEqual([]);
+    // Funded before the trace starts, or pushed out of it by a flood of dust: the balance still shows it.
+    expect(from({ edges: Array(20).fill(dust), balance: parseEther("2") })).toEqual([]);
+    // The same flood on the wallet's funder: it had at least what it passed on.
+    expect(from({ edges: [edge(300, 5, 1), ...Array(20).fill(edge(1, 300, 2, 1n))] })).toEqual([A(300)]);
+    // Tokens: WETH is ETH; any other token counts from one whole token.
+    const weth = "0x4200000000000000000000000000000000000006" as Address;
+    const usdc = A(0x05dc);
+    expect(from({ edges: [{ ...dust, asset: weth }], balance: parseEther("2") })).toEqual([]);
+    const tokenFloors = { [usdc.toLowerCase()]: 1_000_000n };
+    expect(from({ edges: [{ ...dust, asset: usdc }], tokenFloors })).toEqual([]);
+    expect(from({ edges: [{ ...dust, value: 500_000_000n, asset: usdc }], tokenFloors })).toEqual([A(1)]);
+  });
+
+  test("hiding a funder fails: splitting the payment, tiny funding, cycling your own ETH, paying the funder first", () => {
+    const F = A(100);
+    const from = (edges: FundingEdge[]) => countedFunding({ wallet: A(5), edges }, new Set(), parseEther("0.1")).map((l) => l.from);
+    expect(from(Array.from({ length: 5 }, () => edge(100, 5, 1, parseEther("0.03"))))).toContain(F);
+    expect(from([edge(100, 5, 1, parseEther("0.01"))])).toContain(F); // below the minimum, but all it has
+    // 5 -> 77 -> 5 with 2 ETH of its own: netted off, so the real funder still counts.
+    expect(from([edge(100, 5, 1), edge(77, 5, 1, parseEther("2")), edge(5, 77, 2, parseEther("2"))])).toEqual([F]);
+    expect(from([edge(100, 5, 1), edge(5, 100, 2, 1n)])).toContain(F);
   });
 
   test("exchanges never link; fresh wallets share the pool; unrelated aged wallets get their own cap", () => {
@@ -132,7 +183,13 @@ describe("LaunchService instant launch", () => {
     const signer = privateKeyToAccount(generatePrivateKey());
     const svc = new LaunchService({
       store: new LaunchStore(mkdtempSync(join(tmpdir(), "kin-instant-"))),
-      verify: async () => false,
+      verify: async (address, message, signature) => {
+        try {
+          return getAddress(await recoverMessageAddress({ message, signature })) === getAddress(address);
+        } catch {
+          return false;
+        }
+      },
       rpc: () => new Rpc(RPC),
       history: (rpc) => new RpcScanHistory(rpc),
       excluded: new Set(),
@@ -176,16 +233,25 @@ describe("LaunchService instant launch", () => {
     });
     expect(await svc.evidence(slug)).toBe(policy.json);
 
-    const p1 = await svc.permit(slug, bundle[0]!.address);
-    const p2 = await svc.permit(slug, bundle[1]!.address);
-    const p3 = await svc.permit(slug, bundle[2]!.address);
+    // A first assignment needs the wallet's own signature; nobody else can trigger it.
+    const ask = async (a: ReturnType<typeof acct>) => svc.permit(slug, a.address, await a.signMessage({ message: permitMessage(slug, a.address, 31337) }));
+    await expect(svc.permit(slug, bundle[0]!.address)).rejects.toThrow("sign the message");
+    const stranger = acct();
+    const forged = await stranger.signMessage({ message: permitMessage(slug, bundle[0]!.address, 31337) });
+    await expect(svc.permit(slug, bundle[0]!.address, forged)).rejects.toThrow("signature does not match");
+    // An empty wallet has nothing to trace: it must be funded before it gets a (final) assignment.
+    await expect(svc.permit(slug, stranger.address, await stranger.signMessage({ message: permitMessage(slug, stranger.address, 31337) }))).rejects.toThrow("fund this wallet first");
+    expect(svc.permits(slug)).toHaveLength(0);
+    const p1 = await ask(bundle[0]!);
+    const p2 = await ask(bundle[1]!);
+    const p3 = await ask(bundle[2]!);
     expect(new Set([p1.entityId, p2.entityId, p3.entityId]).size).toBe(1);
     expect(p3.tier).toBe("linked");
     expect(p3.entityMembers).toBe(3);
-    const pa = await svc.permit(slug, aged.address);
+    const pa = await ask(aged);
     expect(pa.entityId).not.toBe(p1.entityId);
     expect(pa.tier).toBe("aged");
-    const pf = await svc.permit(slug, fresh.address);
+    const pf = await ask(fresh);
     expect(pf.tier).toBe("fresh");
     expect(pf.cap).toBe(parseEther("0.5").toString());
 
@@ -212,7 +278,7 @@ describe("LaunchService instant launch", () => {
     expect(pv.entityId).toBe(p1.entityId);
     expect(svc.permits(slug)).toHaveLength(before);
     expect((await svc.preview(slug, bundle[0]!.address)).assigned).toBe(true);
-    const pl = await svc.permit(slug, late.address);
+    const pl = await ask(late);
     expect(pl.entityId).toBe(p1.entityId);
     expect(pl.cap).toBe(p1.cap);
     expect(svc.permits(slug)).toHaveLength(6);

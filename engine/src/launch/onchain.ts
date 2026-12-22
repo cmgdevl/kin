@@ -50,11 +50,68 @@ export function deployLaunch(svc: LaunchService, slug: string, c: Clients) {
   return withAdminLock(() => deployLaunchNow(svc, slug, c));
 }
 
+/**
+ * What became of a transaction this engine sent: mined (with its receipt), still pending, or dropped (unknown to the
+ * node). An RPC error is rethrown, never read as "dropped", so a flaky node can't trigger a second deploy.
+ */
+export async function resolveSentTx(c: Pick<Clients, "pub">, hash: Hex) {
+  try {
+    const rcpt = await c.pub.getTransactionReceipt({ hash });
+    return { state: "mined" as const, rcpt };
+  } catch (e) {
+    if ((e as Error).name !== "TransactionReceiptNotFoundError") throw e;
+  }
+  try {
+    await c.pub.getTransaction({ hash });
+    return { state: "pending" as const };
+  } catch (e) {
+    if ((e as Error).name !== "TransactionNotFoundError") throw e;
+    return { state: "dropped" as const };
+  }
+}
+
+/** Record a mined createLaunch on the launch, from its receipt and the window it was sent with. */
+function attachFromReceipt(
+  svc: LaunchService,
+  slug: string,
+  hash: Hex,
+  rcpt: { status: string; logs: Parameters<typeof parseEventLogs>[0]["logs"] },
+  p: NonNullable<ReturnType<LaunchService["get"]>["pendingDeploy"]>,
+) {
+  const [ev] = parseEventLogs({ abi: kinLaunchFactoryAbi, logs: rcpt.logs, eventName: "LaunchCreated" });
+  if (!ev) throw new Error(`createLaunch ${hash} has no LaunchCreated event`);
+  const k = ev.args.key;
+  return svc.attachOnchain(slug, {
+    poolId: ev.args.id as Hex,
+    key: { currency0: k.currency0, currency1: k.currency1, fee: k.fee, tickSpacing: k.tickSpacing, hooks: k.hooks },
+    token: ev.args.token,
+    launchTx: hash,
+    windowStart: p.windowStart,
+    windowEnd: p.windowEnd,
+    lockDuration: p.lockDuration,
+    rootVersion: p.rootVersion,
+  }).onchain!;
+}
+
 async function deployLaunchNow(svc: LaunchService, slug: string, c: Clients) {
-  const rec = svc.get(slug);
+  let rec = svc.get(slug);
   const instant = rec.mode === "instant";
   if (!instant && !rec.allowlist) throw new Error("build the allowlist first");
   if (rec.onchain) throw new Error("already deployed");
+  // A deploy that was sent earlier but never confirmed (e.g. the receipt wait timed out): resolve that transaction
+  // first. Only a reverted or dropped one is sent again, so a slow RPC never produces a second pool.
+  if (rec.pendingDeploy) {
+    const p = rec.pendingDeploy;
+    const r = await resolveSentTx(c, p.tx);
+    if (r.state === "pending") throw new Error(`createLaunch ${p.tx} is still pending; it will be picked up when it confirms`);
+    if (r.state === "mined" && r.rcpt.status === "success") {
+      const onchain = attachFromReceipt(svc, slug, p.tx, r.rcpt, p);
+      if (!instant) await publishMirror(svc, slug);
+      return onchain;
+    }
+    svc.setPendingDeploy(slug, null); // reverted or dropped: deploy afresh
+    rec = svc.get(slug);
+  }
   let commit = rec.allowlist
     ? { root: rec.allowlist.root, evidenceHash: rec.allowlist.evidenceHash, stats: rec.allowlist.stats, version: rec.allowlist.version }
     : null;
@@ -97,20 +154,21 @@ async function deployLaunchNow(svc: LaunchService, slug: string, c: Clients) {
     chain: c.wallet.chain,
     account: c.wallet.account,
   });
-  const rcpt = await c.pub.waitForTransactionReceipt({ hash });
-  if (rcpt.status !== "success") throw new Error(`createLaunch reverted: ${hash}`);
-  const [ev] = parseEventLogs({ abi: kinLaunchFactoryAbi, logs: rcpt.logs, eventName: "LaunchCreated" });
-  const k = ev!.args.key;
-  const onchain = svc.attachOnchain(slug, {
-    poolId: ev!.args.id as Hex,
-    key: { currency0: k.currency0, currency1: k.currency1, fee: k.fee, tickSpacing: k.tickSpacing, hooks: k.hooks },
-    token: ev!.args.token,
-    launchTx: hash,
+  // Saved before waiting: if the wait fails, the launch still knows which transaction may have created its pool.
+  const pending = {
+    tx: hash,
     windowStart: Number(windowStart),
     windowEnd: Number(windowStart) + rec.window.lengthSec,
     lockDuration: rec.window.lockSec,
     rootVersion: commit!.version,
-  }).onchain!;
+  };
+  svc.setPendingDeploy(slug, pending);
+  const rcpt = await c.pub.waitForTransactionReceipt({ hash });
+  if (rcpt.status !== "success") {
+    svc.setPendingDeploy(slug, null);
+    throw new Error(`createLaunch reverted: ${hash}`);
+  }
+  const onchain = attachFromReceipt(svc, slug, hash, rcpt, pending);
   if (!instant) await publishMirror(svc, slug);
   return onchain;
 }

@@ -1,4 +1,4 @@
-import { decodeFunctionResult, encodeFunctionData, getAddress, isAddress, type Address, type Hex, type LocalAccount } from "viem";
+import { decodeFunctionResult, encodeFunctionData, formatEther, getAddress, isAddress, type Address, type Hex, type LocalAccount } from "viem";
 import { kinHookAbi } from "../abi/kin";
 import { buildAllowlist, type AllowlistEntry } from "../allowlist/build";
 import { CLUSTER_METHOD, clusterByFunding } from "../cluster/cluster";
@@ -7,8 +7,8 @@ import type { HistoryProvider } from "../data/history";
 import { hex, Rpc } from "../data/rpc";
 import { measureBlockTime } from "../scan/earlyBuyers";
 import type { WalletProfile } from "../types";
-import { assignInstant, instantPolicy, signPermit, type PermitAssignment } from "./instant";
-import { disputeMessage, registrationMessage } from "./registration";
+import { assignInstant, INSTANT_METHOD, instantPolicy, minBalanceFor, minFundingFor, signPermit, type PermitAssignment } from "./instant";
+import { disputeMessage, registrationMessage, permitMessage } from "./registration";
 import type { Dispute, LaunchRecord, LaunchStore } from "./store";
 import { BaseVerifyError, type BaseVerifyClient, type VerifyOutcome } from "../verify/baseVerify";
 
@@ -322,10 +322,11 @@ export class LaunchService {
         freshPoolCapWei: rec.tiers.freshPoolCapWei,
         freshMaxNonce: rec.tiers.freshMaxNonce,
         freshMaxAgeHours: rec.tiers.freshMaxAgeHours ?? 0,
+        minFundingWei: minFundingFor(BigInt(rec.tiers.capWei)).toString(),
       },
       permitSigner: this.d.permitSigner.address,
       method: {
-        heuristic: `${CLUSTER_METHOD}; funding (native ETH, or a funding token sent by a wallet) traced within 2 hops when the wallet asks to buy`,
+        heuristic: `${INSTANT_METHOD} Funding (native ETH, or a funding token sent by a wallet) is traced within 2 hops when the wallet asks for its limit.`,
         fundingWindowHours: this.d.fundingWindowHours === 0 ? "whole history" : this.d.fundingWindowHours,
         fundingTokens: this.d.fundingTokens ?? [],
         exclusions: this.d.exclusionsSource,
@@ -344,8 +345,12 @@ export class LaunchService {
    * Instant launches: trace the wallet's funding now, assign its entity (or return the one it already has), and
    * sign a KinPermit the hook accepts until `deadline`. A wallet keeps its first assignment: the entity's cap is
    * pinned onchain by its first buy, so assignments never change once handed out.
+   *
+   * A first assignment needs the wallet's own signature over permitMessage(): otherwise anyone could trigger it at a
+   * moment of their choosing, for instance just after sending the wallet a transfer. Fetching an existing assignment
+   * again (to refresh the permit) needs no signature: it can't change anything.
    */
-  async permit(slug: string, walletIn: string) {
+  async permit(slug: string, walletIn: string, signature?: Hex) {
     if (!isAddress(walletIn)) throw new LaunchError("invalid wallet");
     const wallet = getAddress(walletIn);
     const rec = this.get(slug);
@@ -359,7 +364,16 @@ export class LaunchService {
 
     let assignment = (rec.permits ?? []).find((p) => p.wallet === wallet);
     if (!assignment) {
-      const { nonce, firstFundedAt, edges } = await this.traceCandidate(wallet);
+      if (!signature) throw new LaunchError("sign the message from /messages/permit with this wallet to get its limit", 401);
+      const ok = await this.d.verify(wallet, permitMessage(slug, wallet, rec.chainId), signature);
+      if (!ok) throw new LaunchError("signature does not match wallet", 401);
+      const candidate = await this.traceCandidate(wallet);
+      const { nonce, firstFundedAt } = candidate;
+      // A link is final, and in an empty wallet any stray transfer would look like its funder.
+      const minBalance = minBalanceFor(BigInt(rec.tiers.capWei));
+      if (candidate.balance < minBalance) {
+        throw new LaunchError(`fund this wallet first: it needs at least ${formatEther(minBalance)} ETH to get a limit`, 409);
+      }
       // Assigned under the lock, against every assignment made so far (including ones made while tracing).
       assignment = this.update(slug, (cur) => {
         const list = cur.permits ?? [];
@@ -370,8 +384,9 @@ export class LaunchService {
           freshPoolCapWei: BigInt(cur.tiers.freshPoolCapWei),
           freshMaxNonce: cur.tiers.freshMaxNonce,
           freshMaxAgeHours: cur.tiers.freshMaxAgeHours ?? 0,
+          minFundingWei: minFundingFor(BigInt(cur.tiers.capWei)),
         };
-        const a = assignInstant(slug, list, { wallet, nonce, firstFundedAt, edges }, tiers, this.now(), this.d.excluded);
+        const a = assignInstant(slug, list, candidate, tiers, this.now(), this.d.excluded);
         const rowNew: PermitAssignment = { wallet, ...a, at: this.now(), nonce, ...(firstFundedAt !== undefined ? { firstFundedAt } : {}) };
         cur.permits = [...list, rowNew];
         return rowNew;
@@ -414,7 +429,22 @@ export class LaunchService {
       rpc,
     });
     const nonce = Number(BigInt(await rpc.call<Hex>("eth_getTransactionCount", [wallet, "latest"])));
-    return { nonce, firstFundedAt: traced.firstFundedAt.get(wallet.toLowerCase()), edges: traced.edges };
+    const balance = BigInt(await rpc.call<Hex>("eth_getBalance", [wallet, "latest"]));
+    // One whole token is the least that counts: 1 unit of USDC must not make its sender a funder.
+    const tokenFloors: Record<string, bigint> = {};
+    for (const t of this.d.fundingTokens ?? []) {
+      const decimals = Number(BigInt(await rpc.call<Hex>("eth_call", [{ to: t, data: "0x313ce567" }, "latest"])));
+      tokenFloors[t.toLowerCase()] = 10n ** BigInt(decimals);
+    }
+    return {
+      wallet,
+      nonce,
+      balance,
+      tokenFloors,
+      firstFundedAt: traced.firstFundedAt.get(wallet.toLowerCase()),
+      edges: traced.edges,
+      serviceEdges: traced.serviceEdges,
+    };
   }
 
   /**
@@ -430,15 +460,16 @@ export class LaunchService {
     const have = all.find((p) => p.wallet === wallet);
     const members = (id: Hex, extra: number) => all.filter((p) => p.entityId === id).length + extra;
     if (have) return { ...have, tier: effectiveTier(have, all), assigned: true, entityMembers: members(have.entityId, 0) };
-    const { nonce, firstFundedAt, edges } = await this.traceCandidate(wallet);
+    const candidate = await this.traceCandidate(wallet);
     const tiers = {
       capWei: BigInt(rec.tiers.capWei),
       freshPoolCapWei: BigInt(rec.tiers.freshPoolCapWei),
       freshMaxNonce: rec.tiers.freshMaxNonce,
       freshMaxAgeHours: rec.tiers.freshMaxAgeHours ?? 0,
+      minFundingWei: minFundingFor(BigInt(rec.tiers.capWei)),
     };
-    const a = assignInstant(slug, all, { wallet, nonce, firstFundedAt, edges }, tiers, this.now(), this.d.excluded);
-    return { wallet, ...a, nonce, assigned: false, entityMembers: members(a.entityId, 1) };
+    const a = assignInstant(slug, all, candidate, tiers, this.now(), this.d.excluded);
+    return { wallet, ...a, nonce: candidate.nonce, assigned: false, entityMembers: members(a.entityId, 1) };
   }
 
   /** Every assignment handed out for an instant launch, in order. */
@@ -519,10 +550,20 @@ export class LaunchService {
     });
   }
 
+  /** Record (or clear) a sent-but-unconfirmed createLaunch transaction. */
+  setPendingDeploy(slug: string, pending: LaunchRecord["pendingDeploy"] | null) {
+    return this.update(slug, (rec) => {
+      if (pending) rec.pendingDeploy = pending;
+      else delete rec.pendingDeploy;
+      return rec;
+    });
+  }
+
   attachOnchain(slug: string, onchain: NonNullable<LaunchRecord["onchain"]>) {
     this.rootCache.delete(slug);
     return this.update(slug, (rec) => {
       rec.onchain = onchain;
+      delete rec.pendingDeploy; // confirmed
       return rec;
     });
   }

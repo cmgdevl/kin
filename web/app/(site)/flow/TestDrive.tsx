@@ -299,7 +299,10 @@ export function TestDrive() {
       for (const r of ROLES) {
         if (P().permits?.[r]) continue;
         setStatus(`Getting ${ROLE_LABEL[r]}'s limit…`);
-        const pm = await post<Permit>(`/launches/${L.slug}/permit`, { wallet: a[r] });
+        // Each wallet signs for its own limit (locally, with its key): Kin only assigns a wallet that asked itself.
+        const { message } = await api<{ message: string }>(`/launches/${L.slug}/messages/permit?wallet=${a[r]}`);
+        const signature = await walletFor(keys[r]).signMessage({ message });
+        const pm = await post<Permit>(`/launches/${L.slug}/permit`, { wallet: a[r], signature });
         // The launch page reads the same cache, so the test wallet can also buy there.
         try {
           localStorage.setItem(`kin:permit:${L.slug}:${a[r].toLowerCase()}`, JSON.stringify(pm));

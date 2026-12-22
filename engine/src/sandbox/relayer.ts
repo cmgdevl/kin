@@ -16,8 +16,7 @@ import {
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { kinHookAbi, kinLaunchFactoryAbi, kinRouterAbi, kinVaultAbi } from "../abi/kin";
-import { CLUSTER_METHOD } from "../cluster/cluster";
-import { assignInstant, instantPolicy, signPermit, type PermitAssignment } from "../launch/instant";
+import { assignInstant, INSTANT_METHOD, instantPolicy, signPermit, type PermitAssignment } from "../launch/instant";
 import type { FundingEdge } from "../types";
 
 /**
@@ -172,7 +171,7 @@ export async function runSandbox(cfg: SandboxConfig, emit: (e: SandboxEvent) => 
     chainId: cfg.chainId,
     tiers: { capWei: capWei.toString(), freshPoolCapWei: capWei.toString(), freshMaxNonce: -1, freshMaxAgeHours: 0 },
     permitSigner: relayer.account.address,
-    method: { heuristic: CLUSTER_METHOD, maxHops: 2, source: "funding transactions observed by the sandbox relayer" },
+    method: { heuristic: INSTANT_METHOD, maxHops: 2, source: "funding transactions observed by the sandbox relayer" },
   });
   emit({
     type: "step",

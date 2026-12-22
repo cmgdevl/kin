@@ -8,7 +8,7 @@ Splitting money across ten wallets no longer buys ten times more.
 **[Live site](https://kinverse.vercel.app)** (Base Sepolia, test ETH) · [Test it in 10 minutes](TEST.md) · [Run it locally](#run-it-locally)
 
 - **Stack:** Solidity and Foundry (Uniswap v4 hook), Bun engine, Next.js on Vercel, Base Sepolia
-- **Proof:** 53 contract tests and 62 engine tests; 3 linked wallets tried to buy the full limit and only 1 buy landed
+- **Proof:** 53 contract tests and 72 engine tests; 3 linked wallets tried to buy the full limit and only 1 buy landed
 
 ---
 
@@ -46,7 +46,7 @@ sequenceDiagram
     participant E as Kin engine
     participant H as KinHook (Uniswap v4 pool)
     participant V as KinVault
-    B->>E: ask for a limit (no sign-up, nothing to sign)
+    B->>E: ask for a limit (no sign-up; one free signature)
     E->>E: trace where the wallet's ETH came from, up to 2 transfers back
     E->>E: put it in an entity (alone, or with wallets that share a funder)
     E-->>B: signed permit: entity id + the entity's limit (EIP-712)
@@ -93,6 +93,12 @@ Exchanges and bridges are left out of the trace on purpose, so two people who wi
 not linked. Kin's test-ETH faucet is treated the same way. Beyond the labelled list, any funder that is a contract or
 has sent 10,000 or more transactions (an exchange hot wallet, a public faucet) counts as a public service and links
 no one.
+
+On instant launches a link is final, so a sender has to be a real funder. In total it must have sent at least a tenth
+of the launch's limit and 20% of the wallet's money, or half of that money whatever the amount. "The wallet's money" is
+what it received or what it holds, whichever is larger, so sending someone dust can't pull them into your group. Only
+the wallet itself can ask for its limit: the first request needs its signature, and a wallet holding at least 1% of the
+limit. These rules are in each launch's policy file, whose hash is onchain.
 
 ## What you can do on the site
 
@@ -176,7 +182,8 @@ Hook limits: window 5 minutes to 24 hours, lock up to 7 days, review period 30 m
 | GET | `/launches` | Every launch, public view |
 | POST | `/launches` | `{name, symbol, capEth, windowMin, lockMin, creator?}`: create and deploy a launch |
 | GET | `/launches/:slug` | One launch |
-| POST | `/launches/:slug/permit` | `{wallet}`: trace funding now, return the entity and a signed permit |
+| GET | `/launches/:slug/messages/permit?wallet=` | The exact text a wallet signs to ask for its limit |
+| POST | `/launches/:slug/permit` | `{wallet, signature}`: trace funding now, return the entity and a signed permit. The signature is needed for a wallet's first request only |
 | GET | `/launches/:slug/permits` | Every limit handed out in the launch, with the funding transfers behind it |
 | GET | `/launches/:slug/preview/:wallet` | The entity a wallet would get now (nothing saved) |
 | GET | `/wallets/:wallet` | Every launch a wallet has a limit in |
@@ -219,7 +226,7 @@ What Kin does not do, today:
 | Piece | State |
 |---|---|
 | Contracts | 53 tests pass (`cd contracts && forge test`), 12 of them for instant-launch permits. Deployed to Base Sepolia (addresses above) |
-| Engine | 62 tests pass (`cd engine && bun test`), including launch-backend and instant-launch integration tests on a local chain |
+| Engine | 72 tests pass (`cd engine && bun test`), including launch-backend and instant-launch integration tests on a local chain |
 | Instant launches on Base Sepolia | Live. Demo launches are kept open around the clock; launches created from the site deploy in about 6 seconds |
 | The flow, do it yourself | Verified end to end in a browser on Base Sepolia (9 Nov 2026, 42 s): 3 wallets funded from one, linked into one entity, each tried to buy the full 0.0001 ETH limit; 1 buy landed, 2 reverted with `EntityCapExceeded`, 0.0001 ETH recorded by the hook for the group. On a normal pool all 3 would land |
 | The flow, at scale (sandbox) | Run on Base Sepolia (9 Nov 2026): every wallet tries to buy the group's whole limit; Kin pool 1 of 20 buys, plain pool 20 of 20. The refused buys revert with `EntityCapExceeded(entity, 0.00002 ETH cap, 0.00004 ETH attempted)` |

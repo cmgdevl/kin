@@ -38,6 +38,13 @@ export interface LaunchRecord {
   creator?: Address;
   /** Demo launches: a hookless pool with the same token settings, for "what would a plain pool do" comparisons. */
   plainTwin?: { poolId: Hex; key: { currency0: Address; currency1: Address; fee: number; tickSpacing: number; hooks: Address }; token: Address; launchTx: Hex };
+  /**
+   * A createLaunch transaction that was sent but not yet confirmed. Saved before waiting for the receipt, so a timeout
+   * can't lose a pool that exists onchain, and a retry resolves this transaction instead of deploying a second pool.
+   */
+  pendingDeploy?: { tx: Hex; windowStart: number; windowEnd: number; lockDuration: number; rootVersion: number };
+  /** The same for a demo launch's plain twin. */
+  pendingTwin?: { tx: Hex };
   /** Instant launches: every entity assignment, in issue order (append-only, public). */
   permits?: PermitAssignment[];
   /** Instant launches: the published policy file; its keccak256 is the evidenceHash committed onchain. */

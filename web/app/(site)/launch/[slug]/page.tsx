@@ -498,6 +498,7 @@ function InstantWallet({ launch, phase, now, onChange }: { launch: LaunchView; p
   const { address, isConnected } = useAccount();
   const chainId = useChainId();
   const { switchChain } = useSwitchChain();
+  const { signMessageAsync } = useSignMessage();
   const [permit, setPermit] = useState<Permit | null>(null);
   const cacheKey = address ? `kin:permit:${launch.slug}:${address.toLowerCase()}` : null;
   const [status, setStatus] = useState<WalletStatus | null>(null);
@@ -526,7 +527,17 @@ function InstantWallet({ launch, phase, now, onChange }: { launch: LaunchView; p
     setBusy(true);
     setErr(null);
     try {
-      const p = await post<Permit>(`/launches/${launch.slug}/permit`, { wallet: address });
+      // A wallet that already has its limit gets the permit back without signing. A first assignment needs the
+      // wallet's own signature, so nobody else can choose when its funding is traced.
+      let p: Permit;
+      try {
+        p = await post<Permit>(`/launches/${launch.slug}/permit`, { wallet: address });
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.status !== 401) throw e;
+        const { message } = await api<{ message: string }>(`/launches/${launch.slug}/messages/permit?wallet=${address}`);
+        const signature = await signMessageAsync({ message });
+        p = await post<Permit>(`/launches/${launch.slug}/permit`, { wallet: address, signature });
+      }
       setPermit(p);
       try {
         if (cacheKey) localStorage.setItem(cacheKey, JSON.stringify(p));
@@ -539,7 +550,7 @@ function InstantWallet({ launch, phase, now, onChange }: { launch: LaunchView; p
     } finally {
       setBusy(false);
     }
-  }, [address, cacheKey, launch.slug, onChange]);
+  }, [address, cacheKey, launch.slug, onChange, signMessageAsync]);
 
   if (!isConnected || !address) {
     return (
@@ -580,8 +591,8 @@ function InstantWallet({ launch, phase, now, onChange }: { launch: LaunchView; p
           </button>
           <p className="small faint" style={{ marginTop: 10 }}>
             Kin reads this wallet&apos;s funding (two hops, exchanges excluded) and signs a permit for your limit that lasts until the
-            window closes. It is saved in this browser, so you can still buy if Kin&apos;s engine goes offline. Nothing to sign;
-            nothing is spent.
+            window closes. It is saved in this browser, so you can still buy if Kin&apos;s engine goes offline. Your wallet
+            signs one free message to ask; nothing is spent.
           </p>
         </>
       ) : o ? (

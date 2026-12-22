@@ -9,7 +9,7 @@ const d = (s: number) => ({ "--d": `${s}s` }) as React.CSSProperties;
 const STEPS = [
   {
     title: "Connect",
-    body: "Open the launch and connect a wallet. No sign-up, no allowlist to join, nothing to sign.",
+    body: "Open the launch and connect a wallet. No sign-up, no allowlist to join.",
     icon: "M5 12.5 9.5 17 19 7.5",
   },
   {
