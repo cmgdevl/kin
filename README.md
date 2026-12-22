@@ -300,7 +300,8 @@ Useful engine settings: `DEMO_LAUNCHES`, `PUBLIC_LAUNCHES`, `PUBLIC_LAUNCHES_PER
 top of the file that reads them.
 
 Real-network jobs, one command each (results land in `reports/`): `engine/scripts/real-mainnet.sh` (replay sample
-and Gate A on Base mainnet) and `engine/scripts/real-sepolia.sh` (deploy if needed, Gate B, one sandbox run).
+and Gate A on Base mainnet) and `engine/scripts/real-sepolia.sh` (deploy if there is no live
+deployment or its permit format is older than this code, Gate B, one sandbox run; about 35 minutes and 0.002 test ETH).
 
 ## Repository layout
 

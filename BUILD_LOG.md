@@ -35,6 +35,12 @@ Checked: contracts 56 tests, engine 75, web type-check and build, sandbox on a l
 20 of 20). In a browser on a local chain, with a signing wallet: launch from the form, sign for a limit, buy, add ETH and
 check again; and The flow, do it yourself (1 of 3 buys landed). Not deployed, and not tested on Base Sepolia.
 
+Deploy script (prompt: "Do that"): `real-sepolia.sh` only checked that the recorded contracts had code, so it would have
+kept the 9 Nov ones. It now also compares the hook's permit format with this code's, for the launch and the sandbox
+deployment, moves an outdated file aside and deploys anew; an RPC error stops it. Its sandbox run uses small buys, as the
+hosted engine does, and a new engine leaves out seeded launches that are on older contracts. Checked on a local fork of
+Base Sepolia, not on the live chain.
+
 ---
 
 ## Tue 22 Dec 2026: engine audit, six fixes

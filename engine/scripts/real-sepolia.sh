@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Real Base Sepolia run: deploy Kin (unless a deployment with live code is recorded) -> Gate B (launch,
+# Real Base Sepolia run: deploy Kin (unless the recorded deployment is live and matches this code) -> Gate B (launch,
 # rejected swap through Uniswap's PoolSwapTest, capped + vaulted KinRouter buy) -> one attack-sandbox run.
 # Gate B's window opens after the hook's minimum review period (KIN_MIN_REVIEW_SECONDS, 1800 by default).
 # The sandbox runs on its own deployment (deployments/84532-sandbox.json), whose hook has no review period,
@@ -43,28 +43,56 @@ deployment_live() {
     [ "$code" != "0x" ] || return 1
   done
 }
-if deployment_live; then
-  echo "== using the recorded deployment (all contracts have code)"
-else
-  if [ -f "$DEP" ]; then
-    mv "$DEP" "deployments/84532.stale-${STAMP}.json"
-    echo "== recorded deployment had no code onchain; moved to deployments/84532.stale-${STAMP}.json"
+# The engine signs permits in the format this code's hook checks, so a live hook with another format is outdated.
+PERMIT_TYPE=$(grep -oE 'KinPermit\([^)]*\)' src/KinHook.sol | grep 'bytes32 poolId' | head -1)
+[ -n "$PERMIT_TYPE" ] || { echo "no KinPermit type found in src/KinHook.sol"; exit 1; }
+PERMIT_HASH=$(cast keccak "$PERMIT_TYPE")
+# As above, only a clear answer counts: a hook that reverts has no such function; any other error stops the run.
+# (cast can print an error and still exit 0, so this reads the reply, not the exit code.)
+deployment_current() {
+  local hook out
+  hook=$(jq -r .kinHook "$1")
+  out=$(cast call "$hook" "PERMIT_TYPEHASH()(bytes32)" --rpc-url "$RPC" 2>&1) || true
+  [[ "$out" == *"execution reverted"* ]] && return 1
+  if ! [[ "$out" =~ ^0x[0-9a-fA-F]{64}$ ]]; then
+    echo "could not read the permit format of $hook: $out; stopping" >&2
+    exit 1
   fi
+  [ "$out" = "$PERMIT_HASH" ]
+}
+# True if the recorded deployment can be used; otherwise moves its file aside (the old contracts stay onchain).
+usable() {
+  local f=$1 why=replaced
+  [ -f "$f" ] || return 1
+  if deployment_live "$f"; then
+    deployment_current "$f" && return 0
+    echo "== $f is live but uses an older permit format than this code: deploying new contracts"
+  else
+    why=stale
+    echo "== $f has no code onchain"
+  fi
+  mv "$f" "${f%.json}.${why}-${STAMP}.json"
+  echo "   kept as ${f%.json}.${why}-${STAMP}.json"
+  return 1
+}
+if usable "$DEP"; then
+  echo "== using the recorded deployment (live, current permit format)"
+else
   echo "== deploy Kin to Base Sepolia"
   forge script script/DeployKin.s.sol --rpc-url "$RPC" --broadcast --slow
-  deployment_live || { echo "deployment did not land onchain; see the forge output above"; exit 1; }
+  deployment_live && deployment_current "$DEP" || { echo "deployment did not land onchain; see the forge output above"; exit 1; }
+  NEW=1
 fi
 jq . "$DEP"
 
 SBX=deployments/84532-sandbox.json
-if deployment_live "$SBX"; then
-  echo "== using the recorded sandbox deployment"
+if usable "$SBX"; then
+  echo "== using the recorded sandbox deployment (live, current permit format)"
 else
-  [ -f "$SBX" ] && mv "$SBX" "deployments/84532-sandbox.stale-${STAMP}.json"
   echo "== deploy the sandbox's own Kin contracts (no minimum review period)"
   KIN_DEPLOYMENT_NAME=sandbox KIN_MIN_REVIEW_SECONDS=0 KIN_MIN_WINDOW_SECONDS=60 \
     forge script script/DeployKin.s.sol --rpc-url "$RPC" --broadcast --slow
-  deployment_live "$SBX" || { echo "sandbox deployment did not land onchain; see the forge output above"; exit 1; }
+  deployment_live "$SBX" && deployment_current "$SBX" || { echo "sandbox deployment did not land onchain; see the forge output above"; exit 1; }
 fi
 
 # forge script can print "Error: script failed" and still exit 0, so every step below is checked onchain.
@@ -107,9 +135,17 @@ if ! grep -q "UntrustedRouter: OK" "$ROOT/reports/gate-b-${STAMP}.log" || [ "$SP
 fi
 echo "GATE B PASSED: other router rejected (UntrustedRouter); onchain entity spend $SPENT wei, $OWED tokens vaulted for $BUYER"
 
+if [ -n "${NEW:-}" ]; then
+  echo "== new contracts are live. Next:"
+  echo "   1. commit contracts/deployments/84532*.json, then redeploy the engine (its image contains them)"
+  echo "   2. set NEXT_PUBLIC_DEPLOYMENT_JSON on Vercel to this, then redeploy the site:"
+  jq -c . "$ROOT/contracts/$DEP"
+fi
+
 echo "== attack sandbox: one run"
 cd "$ROOT/engine"
 SANDBOX_RPC_URL="${SANDBOX_RPC_URL:-$RPC}" SANDBOX_RELAYER_KEY="${SANDBOX_RELAYER_KEY:-$DEPLOYER_PRIVATE_KEY}" \
   SANDBOX_DEPLOYMENT="$ROOT/contracts/$SBX" \
+  SANDBOX_PER_WALLET_ETH="${SANDBOX_PER_WALLET_ETH:-0.00002}" \
   bun run src/sandbox/cli.ts | tee "$ROOT/reports/sandbox-${STAMP}.log" | tail -1
 echo "logs in reports/, stamp ${STAMP}"

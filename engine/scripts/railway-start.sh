@@ -32,6 +32,17 @@ export DATA_DIR="${DATA_DIR:-/data}"
 mkdir -p "$DATA_DIR"
 if [ ! -d "$DATA_DIR/launches" ] && [ -d /app/engine/seed/sepolia ]; then
   cp -r /app/engine/seed/sepolia/. "$DATA_DIR/"
+  # Seeded launches live on the hook they were deployed with; on any other deployment their numbers would read as zero.
+  (cd "$DATA_DIR/launches" && bun -e '
+    const { readdirSync, readFileSync, rmSync } = require("node:fs");
+    const hook = JSON.parse(readFileSync(process.env.LAUNCH_DEPLOYMENT, "utf8")).kinHook.toLowerCase();
+    for (const slug of readdirSync(".")) {
+      const l = JSON.parse(readFileSync(`${slug}/launch.json`, "utf8"));
+      if (l.onchain && l.onchain.key.hooks.toLowerCase() !== hook) {
+        rmSync(slug, { recursive: true });
+        console.log(`left out ${slug}: it is on older contracts`);
+      }
+    }')
   echo "seeded $DATA_DIR from the image"
 fi
 echo "engine: launches on Base Sepolia (history: $LAUNCH_HISTORY_PROVIDER), scan on Base mainnet (history: $HISTORY_PROVIDER), port ${PORT:-8787}"
