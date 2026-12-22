@@ -30,6 +30,10 @@ deployed on 9 Nov; the instant-launch code from 8 and 9 Nov had not been reviewe
 - **A failing plain twin stopped the demo keeper** from scheduling the next window (`launch/demo.ts`). It no longer
   blocks scheduling, and is given up after three failures.
 
+Then cleared all 8 dependency advisories (web 6, engine 2): Next.js 16.5.3, viem 2.58.10, wagmi 3.7.12, and `uuid`
+overridden to 11.1.1 in the engine. `npm audit` and `bun audit` both report none. The new wagmi no longer pulls in Base
+Account and its Solana packages, which Kin never used.
+
 Site copy corrected where it said there is nothing to sign. Checked: engine 72
 tests (10 new), web type-check and build, sandbox on a local chain (Kin pool 1 of 20, plain pool 20 of 20). Not deployed:
 the hosted engine on Railway no longer exists.
